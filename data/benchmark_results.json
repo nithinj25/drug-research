@@ -1,0 +1,40 @@
+{
+  "protocol_A_kg_link_prediction": {
+    "eval_protocol": "within-DOID-namespace (Hetionet CtD, closed-world recall)",
+    "closed_world": true,
+    "n_evaluated": 755,
+    "n_oov": 0,
+    "n_candidates": 77,
+    "n_way_ranking": 77,
+    "hits_at_1": 0.8053,
+    "hits_at_5": 0.9762,
+    "hits_at_10": 0.996,
+    "mrr": 0.8807
+  },
+  "protocol_B_classification": {
+    "eval_protocol": "cross-source (Hetionet CtD as positives, random negatives)",
+    "n_pairs": 1510,
+    "auroc": 0.9995,
+    "auprc": 0.9995
+  },
+  "published_baselines": {
+    "DRKG TransE_l2 (paper)": {
+      "hits_at_1": 0.207,
+      "hits_at_5": 0.403,
+      "hits_at_10": 0.495,
+      "mrr": 0.224
+    },
+    "PREDICT (Gottlieb 2011)": {
+      "auroc": 0.9,
+      "auprc": 0.832,
+      "hits_at_10": null,
+      "mrr": null
+    },
+    "TxGNN (Huang 2023)": {
+      "auroc": 0.929,
+      "auprc": 0.892,
+      "hits_at_10": null,
+      "mrr": null
+    }
+  }
+}
