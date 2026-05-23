@@ -1181,10 +1181,12 @@ class LiteratureAgent:
     def _score_sentiment(self, labels: List[str]) -> float:
         positive = sum(1 for l in labels if l == "POSITIVE_EFFICACY")
         negative = sum(1 for l in labels if l == "NEGATIVE_EFFICACY")
-        total = positive + negative
+        inconclusive = sum(1 for l in labels if l == "INCONCLUSIVE")
+        total = positive + negative + inconclusive
         if total == 0:
             return 0.5
-        return positive / total
+        # Inconclusive papers count as 0.5 — avoids 1.0 when there are no negatives but many inconclusives
+        return (positive + 0.5 * inconclusive) / total
     
     def run(self, drug_name: str, indication: str, options: Optional[Dict] = None) -> Dict[str, Any]:
         """
