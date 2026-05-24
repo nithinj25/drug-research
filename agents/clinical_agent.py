@@ -354,34 +354,58 @@ class TrialIngestionPipeline:
         import difflib
         
         drug_name_lower = drug_name.lower().strip()
-        
+
         # Check 1: Direct match in extracted drug names
         if trial.drug_names:
             for recorded_drug in trial.drug_names:
                 if drug_name_lower in recorded_drug.lower() or recorded_drug.lower() in drug_name_lower:
                     return True
-        
-        # Check 2: Fuzzy match in trial title (must be >60% similar)
-        if trial.title:
-            if difflib.SequenceMatcher(None, drug_name_lower, trial.title.lower()).ratio() > 0.6:
-                return True
-        
-        # Check 3: Substring match in description or inclusion/exclusion criteria
-        description_text = f" {trial.description or ''} {' '.join(trial.inclusion_criteria or [])} {' '.join(trial.exclusion_criteria or '')} ".lower()
+
+        # Check 2: Match in indication field
+        if trial.indication and drug_name_lower in trial.indication.lower():
+            return True
+
+        # Check 3: Match in sponsor name (sometimes drug company name implies drug)
+        description_text = f" {trial.indication or ''} {trial.sponsor or ''} ".lower()
         if drug_name_lower in description_text:
             return True
         
-        # Check 4: Fuzzy match with common synonyms
+        # Check 4: Fuzzy match with common synonyms (generic ↔ brand ↔ trade names)
         synonyms = {
             "aspirin": ["acetylsalicylic", "asa", "salicylate"],
             "ibuprofen": ["advil", "motrin", "ibu"],
             "metformin": ["glucophage", "fortamet"],
             "paracetamol": ["acetaminophen", "tylenol"],
+            "rapamycin": ["sirolimus", "rapamune"],
+            "sirolimus": ["rapamycin", "rapamune"],
+            "imatinib": ["gleevec", "glivec", "sti571"],
+            "everolimus": ["afinitor", "certican", "zortress", "rad001"],
+            "temsirolimus": ["torisel", "cci-779"],
+            "auranofin": ["ridaura"],
+            "methotrexate": ["rheumatrex", "trexall", "amethopterin"],
+            "doxorubicin": ["adriamycin", "rubex"],
+            "cyclophosphamide": ["cytoxan", "neosar"],
+            "rituximab": ["rituxan", "mabthera"],
+            "trastuzumab": ["herceptin"],
+            "bevacizumab": ["avastin"],
+            "pembrolizumab": ["keytruda"],
+            "nivolumab": ["opdivo"],
+            "lenalidomide": ["revlimid"],
+            "thalidomide": ["thalomid"],
+            "bortezomib": ["velcade"],
+            "carfilzomib": ["kyprolis"],
         }
         if drug_name_lower in synonyms:
             for syn in synonyms[drug_name_lower]:
                 if syn in description_text:
                     return True
+        # Also check reverse — if the trial's drug name matches any synonym of this drug
+        for canonical, syns in synonyms.items():
+            if drug_name_lower == canonical or drug_name_lower in syns:
+                all_names = [canonical] + syns
+                for name in all_names:
+                    if name in description_text:
+                        return True
         
         return False
 
