@@ -2,6 +2,9 @@ from datetime import datetime, UTC
 from typing import Dict, List, Optional, Set, Tuple
 import logging
 import requests
+
+# All outbound HTTP goes through utils.http_client for caching + rate limiting.
+from utils.http_client import get as http_get, post as http_post
 import os
 from dataclasses import dataclass, field, asdict
 
@@ -22,8 +25,16 @@ class TargetDiseaseOverlap:
     overlap_score: float
     pathways: List[str]
     directionality_check: Dict[str, str]  # target -> "activates" | "inhibits" | "unknown"
-    method: str = "weighted_overlap"
-    
+    method: str = "weighted_mean_over_drug_targets"
+    n_shared_targets: int = 0
+    # Whether ANY drug target is implicated in the disease. This is the binary
+    # question the Stage 1 gate and the tier rules actually answer; overlap_score
+    # grades degree and must not be thresholded for that purpose.
+    has_mechanistic_overlap: bool = False
+    jaccard: float = 0.0
+    # Pre-fix saturating score, kept so historical runs remain comparable.
+    overlap_score_legacy: float = 0.0
+
     def to_dict(self) -> Dict:
         return asdict(self)
 
@@ -39,8 +50,12 @@ class MechanisticResult:
     disease_genes: List[str]
     pathways: List[str]
     mechanistic_plausibility: str  # "high" | "moderate" | "low"
-    gate_passed: bool = True  # Stage 1 gate: overlap_score >= 0.15
+    gate_passed: bool = True  # Stage 1 gate: >= MIN_SHARED_TARGETS shared targets
     gate_rejection_reason: Optional[str] = None
+    n_shared_targets: int = 0
+    has_mechanistic_overlap: bool = False
+    jaccard: float = 0.0
+    overlap_score_legacy: float = 0.0
     structural_similarity_score: Optional[float] = None
     connectivity_map_score: Optional[float] = None
     safety_flags: List[str] = field(default_factory=list)
@@ -48,8 +63,11 @@ class MechanisticResult:
     timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     summary: str = ""
     method: str = "open_targets_integration"
-    overlap_method: str = "weighted_overlap"
-    gate_threshold_used: float = 0.15
+    overlap_method: str = "weighted_mean_over_drug_targets"
+    # Deprecated: the old numeric gate threshold. The gate now counts shared
+    # targets (min_shared_targets_used); kept so existing readers don't KeyError.
+    gate_threshold_used: float = 0.0
+    min_shared_targets_used: int = 1
     
     def to_dict(self) -> Dict:
         return asdict(self)
@@ -169,13 +187,21 @@ class MolecularAgent:
         indication: str,
         chemical_structure: Optional[str] = None,
         bioactivity_data: Optional[dict] = None,
-        pathway_data: Optional[dict] = None
+        pathway_data: Optional[dict] = None,
+        extra_drug_targets: Optional[List[str]] = None
     ) -> Dict:
         """
         Complete mechanistic analysis with sequential gating support.
         
         Returns dict with:
-        - overlap_score: float (0.0-1.0) - Jaccard index of target-disease overlap
+        - overlap_score: float (0.0-1.0) - mean disease-association strength across
+          the drug's targets. Grades degree of overlap; do not threshold it to test
+          whether a mechanistic link exists.
+        - has_mechanistic_overlap: bool - whether any drug target is disease-linked.
+          This is what the Stage 1 gate and the tier rules key on.
+        - n_shared_targets: int - size of the intersection
+        - jaccard: float - |A∩B| / |A∪B|, reported for reference
+        - overlap_score_legacy: float - pre-fix saturating score (REPORT.md §6.8)
         - overlapping_targets: List[str] - Shared targets
         - mechanistic_plausibility: str - "high" | "moderate" | "low"
         """
@@ -183,7 +209,26 @@ class MolecularAgent:
         
         # Step 1: Get drug targets
         drug_targets = self._get_drug_targets(drug_name)
-        logger.info(f"Drug targets: {len(drug_targets)} found")
+        n_primary = len(drug_targets)
+
+        # Union in targets supplied by the caller (e.g. DrugBank/GNBR targets from
+        # the DRKG traversal that generated this candidate). Without this the gate
+        # judges KG-discovered candidates against a ChEMBL/KB target list that can
+        # be orders of magnitude smaller than the one used to discover them —
+        # metformin: 2 vs 173 — guaranteeing overlap 0.000 and a false REJECT.
+        # The disease-gene side is untouched, so this remains a real test.
+        if extra_drug_targets:
+            known = {t.upper() for t in drug_targets}
+            added = []
+            for target in extra_drug_targets:
+                if target and target.upper() not in known:
+                    known.add(target.upper())
+                    added.append(target)
+            drug_targets = drug_targets + added
+            logger.info(f"Drug targets: {len(drug_targets)} "
+                        f"({n_primary} primary + {len(added)} supplied by caller)")
+        else:
+            logger.info(f"Drug targets: {len(drug_targets)} found")
         
         # Step 2: Get disease genes
         disease_genes, disease_gene_scores, disease_efo_id = self._get_disease_genes_with_scores(indication)
@@ -203,7 +248,9 @@ class MolecularAgent:
         )
         
         # Step 6: Assess mechanistic plausibility
-        plausibility = self._assess_plausibility(overlap_result.overlap_score)
+        plausibility = self._assess_plausibility(
+            overlap_result.overlap_score, overlap_result.has_mechanistic_overlap
+        )
         
         # Step 7: Optional connectivity map scoring (if API key available)
         cmap_score = None
@@ -216,19 +263,32 @@ class MolecularAgent:
         # Step 8: Apply Stage 1 gate logic (NEW FOR 2-PHASE PIPELINE)
         gate_passed = True
         gate_rejection_reason = None
-        
-        threshold = self.get_gate_threshold(len(drug_targets))
-        if overlap_result.overlap_score < threshold:
+
+        # The gate counts shared targets rather than thresholding overlap_score.
+        # The old score saturated at 1.0 after a couple of hits, so every threshold
+        # in the 0.05–0.15 ladder produced identical decisions — the gate was only
+        # ever separating "some mechanistic intersection" from "none" (REPORT.md
+        # §6.8). Now that overlap_score is a real proportion, thresholding it would
+        # silently change which candidates survive, on a scale that has not been
+        # calibrated. Counting shared targets states the actual criterion and keeps
+        # decisions stable until the graded score is tuned against outcomes.
+        min_shared = self.get_min_shared_targets(len(drug_targets))
+        n_shared = overlap_result.n_shared_targets
+        if n_shared < min_shared:
             gate_passed = False
             gate_rejection_reason = (
-                f"Insufficient mechanistic overlap: overlap_score {overlap_result.overlap_score:.3f} < threshold {threshold:.3f} "
-                f"(threshold set for {len(drug_targets)}-target drug). "
-                f"Found only {len(overlap_result.overlapping_targets)} shared target(s). "
+                f"Insufficient mechanistic overlap: {n_shared} shared target(s) < "
+                f"{min_shared} required. "
+                f"Drug has {len(drug_targets)} target(s); overlap_score="
+                f"{overlap_result.overlap_score:.3f}. "
                 f"GATE DECISION: REJECT - Skip remaining agents for this candidate."
             )
             logger.warning(f"❌ Stage 1 GATE FAILED: {gate_rejection_reason}")
         else:
-            logger.info(f"✅ Stage 1 GATE PASSED: overlap_score={overlap_result.overlap_score:.3f}")
+            logger.info(
+                f"✅ Stage 1 GATE PASSED: {n_shared} shared target(s), "
+                f"overlap_score={overlap_result.overlap_score:.3f}"
+            )
         
         # Build result
         result = MechanisticResult(
@@ -243,7 +303,11 @@ class MolecularAgent:
             gate_passed=gate_passed,
             gate_rejection_reason=gate_rejection_reason,
             overlap_method=overlap_result.method,
-            gate_threshold_used=threshold,
+            min_shared_targets_used=min_shared,
+            n_shared_targets=n_shared,
+            has_mechanistic_overlap=overlap_result.has_mechanistic_overlap,
+            jaccard=overlap_result.jaccard,
+            overlap_score_legacy=overlap_result.overlap_score_legacy,
             connectivity_map_score=cmap_score,
             directionality_check=directionality,
             summary=self._generate_summary(
@@ -267,7 +331,7 @@ class MolecularAgent:
         }
         """
         try:
-            resp = requests.post(
+            resp = http_post("open_targets",
                 self.opentargets_url,
                 json={"query": query, "variables": {"name": drug_name}},
                 timeout=10,
@@ -308,7 +372,7 @@ class MolecularAgent:
             }
             """
             try:
-                resp = requests.post(
+                resp = http_post("open_targets",
                     self.opentargets_url,
                     json={"query": query, "variables": {"chemblId": chembl_id}},
                     timeout=10,
@@ -343,7 +407,7 @@ class MolecularAgent:
         """
 
         try:
-            response = requests.post(
+            response = http_post("open_targets",
                 self.opentargets_url,
                 json={"query": query, "variables": {"name": disease_name}},
                 timeout=10,
@@ -403,7 +467,7 @@ class MolecularAgent:
         """
 
         try:
-            response = requests.post(
+            response = http_post("open_targets",
                 self.opentargets_url,
                 json={"query": query, "variables": {"efoId": efo_id}},
                 timeout=10,
@@ -455,6 +519,21 @@ class MolecularAgent:
     ) -> TargetDiseaseOverlap:
         """
         Compute weighted overlap of drug targets vs disease genes.
+
+        overlap_score is the mean disease-association strength across the drug's
+        target set: the summed Open Targets association scores of the intersecting
+        genes, divided by the number of drug targets. It is a genuine proportion in
+        [0, 1] and grades the *degree* of mechanistic intersection.
+
+        The previous formula divided that same numerator by the single highest
+        disease-gene score, so the numerator grew per intersecting gene while the
+        denominator stayed fixed — it saturated at 1.0 after a couple of hits and
+        was effectively binary (see REPORT.md §6.8). It is retained as
+        overlap_score_legacy so historical runs remain comparable.
+
+        Callers must NOT threshold overlap_score to decide whether a mechanistic
+        link exists — use has_mechanistic_overlap. The graded score is not yet
+        calibrated (REPORT.md §6.8).
         """
         drug_set = set(drug_targets)
         disease_set = set(disease_genes)
@@ -462,31 +541,51 @@ class MolecularAgent:
 
         if not intersection:
             overlap_score = 0.0
+            legacy_score = 0.0
+            jaccard = 0.0
         else:
             weighted_score = sum(disease_gene_scores.get(gene, 0.1) for gene in intersection)
+            overlap_score = min(weighted_score / len(drug_set), 1.0) if drug_set else 0.0
+            jaccard = len(intersection) / len(drug_set | disease_set)
+
             max_possible = max(disease_gene_scores.values()) if disease_gene_scores else 1.0
-            overlap_score = min(weighted_score / max_possible, 1.0)
-        
+            legacy_score = min(weighted_score / max_possible, 1.0)
+
         return TargetDiseaseOverlap(
             drug_targets=list(drug_set),
             disease_genes=list(disease_set),
             disease_gene_scores=disease_gene_scores,
             overlapping_targets=list(intersection),
             overlap_score=overlap_score,
-            method="weighted_overlap",
+            method="weighted_mean_over_drug_targets",
             pathways=[],
-            directionality_check={}
+            directionality_check={},
+            n_shared_targets=len(intersection),
+            has_mechanistic_overlap=bool(intersection),
+            jaccard=jaccard,
+            overlap_score_legacy=legacy_score
         )
 
+    def get_min_shared_targets(self, drug_target_count: int) -> int:
+        """
+        Shared-target count required to clear the Stage-1 gate.
+
+        One is enough at any selectivity: a single drug target that is genuinely
+        implicated in the disease is a real mechanistic hypothesis, and demanding
+        more from broadly-targeted drugs would penalise exactly the KG-discovered
+        candidates the traversal exists to find. Raise this only with evidence
+        that single-target hits are mostly false positives.
+        """
+        return 1
+
     def get_gate_threshold(self, drug_target_count: int) -> float:
-        """Dynamic Stage-1 threshold based on drug selectivity."""
-        if drug_target_count <= 1:
-            return 0.05
-        if drug_target_count <= 3:
-            return 0.08
-        if drug_target_count <= 10:
-            return 0.12
-        return 0.15
+        """
+        Deprecated. The Stage-1 gate counts shared targets — see
+        get_min_shared_targets. Returns 0.0 so any surviving caller that compares
+        overlap_score against it reproduces the "any intersection passes" rule.
+        """
+        logger.debug("get_gate_threshold is deprecated; use get_min_shared_targets")
+        return 0.0
     
     def _get_pathways(self, targets: List[str]) -> List[str]:
         """Get enriched pathways for overlapping targets"""
@@ -517,20 +616,24 @@ class MolecularAgent:
         
         return directionality
     
-    def _assess_plausibility(self, overlap_score: float) -> str:
+    def _assess_plausibility(self, overlap_score: float, has_overlap: bool) -> str:
         """
-        Translate overlap score to plausibility category.
-        
-        High: > 0.4
-        Moderate: 0.15 - 0.4
-        Low: < 0.15
+        Translate overlap into a plausibility category.
+
+        No intersecting target is "low". Any intersection is at least "moderate";
+        "high" additionally requires more than 40% of the drug's targets to carry
+        disease association, which on the corrected scale is a strong claim.
+
+        Under the pre-fix saturating score this returned "high" for every candidate
+        with any intersection at all, so the three categories carried no
+        information. Boundaries here are provisional pending calibration
+        (REPORT.md §6.8).
         """
+        if not has_overlap:
+            return "low"
         if overlap_score > 0.4:
             return "high"
-        elif overlap_score >= 0.15:
-            return "moderate"
-        else:
-            return "low"
+        return "moderate"
     
     # ========================================================================
     # LINCS / Connectivity Map Scoring (Optional)
@@ -552,7 +655,8 @@ class MolecularAgent:
         url = "https://api.clue.io/api/perts"
         
         try:
-            response = requests.get(
+            response = http_get(
+                "clue",
                 url,
                 params={"filter": drug_name},
                 headers={"x-api-key": self.clue_key},

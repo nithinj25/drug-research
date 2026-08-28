@@ -29,14 +29,10 @@ import math
 from dotenv import load_dotenv
 load_dotenv()
 
-# LangChain imports with fallback
-try:
-    from langchain_groq import ChatGroq
-    from langchain_openai import ChatOpenAI
-    from langchain_core.messages import HumanMessage, SystemMessage
-    LANGCHAIN_AVAILABLE = True
-except ImportError:
-    LANGCHAIN_AVAILABLE = False
+# LLM access goes through utils.llm_client, which imports langchain lazily.
+# Importing it here at module scope cost minutes on a network filesystem and
+# made the offline test suite impossible to collect.
+from utils.llm_client import get_llm
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -64,8 +60,6 @@ class EvidenceType(Enum):
     PATENT = "patent"
     SAFETY = "safety"
     MOLECULAR = "molecular"
-    MARKET = "market"
-    REGULATORY = "regulatory"
     INTERNAL = "internal"
 
 
@@ -74,19 +68,29 @@ class DimensionType(Enum):
     CLINICAL_EVIDENCE = "clinical_evidence"
     SAFETY_PROFILE = "safety_profile"
     PATENT_FREEDOM = "patent_freedom"
-    MARKET_POTENTIAL = "market_potential"
     MOLECULAR_RATIONALE = "molecular_rationale"
-    REGULATORY_PATH = "regulatory_path"
+    # How crowded the literature already is for this pair — publication volume
+    # and competition index. Named MARKET_POTENTIAL when a market agent existed;
+    # it never measured market size, and the market agent had no real data source.
+    LITERATURE_CROWDING = "literature_crowding"
 
 
-# Score weights for composite calculation
+# Score weights for composite calculation.
+#
+# MARKET_POTENTIAL was renamed to LITERATURE_CROWDING: its surviving feeders are
+# publication volume and the competition index, which measure how crowded the
+# literature is, not commercial opportunity. REGULATORY_PATH was removed — it had
+# no feeder at any point, so it only ever contributed the placeholder 0.5.
+#
+# MOLECULAR_RATIONALE carries real weight now that ingest_molecular_evidence
+# exists; at 0.05 it was tuned for a dimension that was silently a literature
+# proxy. Weights must sum to 1.0 — see tests/test_reasoning_weights.py.
 DIMENSION_WEIGHTS = {
-    DimensionType.CLINICAL_EVIDENCE: 0.30,
+    DimensionType.CLINICAL_EVIDENCE: 0.35,
     DimensionType.SAFETY_PROFILE: 0.30,
-    DimensionType.PATENT_FREEDOM: 0.15,
-    DimensionType.MARKET_POTENTIAL: 0.15,
-    DimensionType.MOLECULAR_RATIONALE: 0.05,
-    DimensionType.REGULATORY_PATH: 0.05,
+    DimensionType.MOLECULAR_RATIONALE: 0.20,
+    DimensionType.PATENT_FREEDOM: 0.10,
+    DimensionType.LITERATURE_CROWDING: 0.05,
 }
 
 
@@ -294,13 +298,25 @@ class EvidenceAggregator:
         return evidence_list
     
     def ingest_patent_evidence(self, drug: str, indication: str, patent_result: Dict) -> List[Evidence]:
-        """Process patent agent results"""
+        """
+        Process patent agent results.
+
+        Emits nothing when freedom-to-operate is `unknown`. An unanswered patent
+        search is not weak evidence of freedom, it is no evidence at all, and
+        emitting a neutral item would let PATENT_FREEDOM score a candidate that
+        was never actually searched. With no evidence the dimension is dropped
+        from the composite entirely (see compute_composite_score).
+        """
+        if patent_result.get("patent_status") == "unknown":
+            logger.info(f"Patent evidence skipped for {drug} → {indication}: FTO unknown")
+            return []
+
         evidence_list = []
-        
+
         # FTO analysis
         fto_score = patent_result.get("fto_score", 0.5)
         risk_assessment = patent_result.get("risk_assessment", "unknown")
-        
+
         evidence_list.append(Evidence(
             evidence_id=f"pat_fto_{drug}_{indication}",
             source_agent=EvidenceType.PATENT,
@@ -326,58 +342,87 @@ class EvidenceAggregator:
         
         return evidence_list
     
-    def ingest_market_evidence(self, drug: str, indication: str, market_result: Dict) -> List[Evidence]:
-        """Process market agent results"""
+    def ingest_molecular_evidence(self, drug: str, indication: str, molecular_result: Dict) -> List[Evidence]:
+        """
+        Process molecular agent results into MOLECULAR_RATIONALE evidence.
+
+        Until this existed, the molecular agent's output never reached the
+        reasoning engine at all: MOLECULAR_RATIONALE was fed only by literature
+        findings, and no evidence anywhere carried EvidenceType.MOLECULAR, so the
+        1.5x mechanism-specific quality weight in score_dimension applied to
+        nothing. The mechanism dimension of a mechanism-driven pipeline was a
+        literature proxy.
+        """
         evidence_list = []
-        
-        # Market size
-        tam = 0
-        tam_estimate = market_result.get("tam_estimate") or market_result.get("market_snapshot", {}).get("tam_estimate")
-        if isinstance(tam_estimate, dict):
-            tam = tam_estimate.get("tam_usd", 0)
-        if tam:
+
+        has_overlap = bool(molecular_result.get("has_mechanistic_overlap",
+                                                molecular_result.get("overlap_score", 0.0) > 0))
+        overlap_score = float(molecular_result.get("overlap_score", 0.0))
+        shared = molecular_result.get("overlapping_targets", []) or []
+
+        # Primary signal: does any drug target participate in the disease at all?
+        evidence_list.append(Evidence(
+            evidence_id=f"mol_overlap_{drug}_{indication}",
+            source_agent=EvidenceType.MOLECULAR,
+            dimension=DimensionType.MOLECULAR_RATIONALE,
+            content=(
+                f"{len(shared)} drug target(s) implicated in {indication}; "
+                f"mean disease-association across the target set {overlap_score:.3f}"
+                if has_overlap else
+                f"No drug target of {drug} is implicated in {indication}"
+            ),
+            confidence=0.9 if has_overlap else 0.8,
+            polarity="positive" if has_overlap else "negative",
+            metadata={
+                "overlap_score": overlap_score,
+                "has_mechanistic_overlap": has_overlap,
+                "n_shared_targets": molecular_result.get("n_shared_targets", len(shared)),
+                "overlap_method": molecular_result.get("overlap_method"),
+            }
+        ))
+
+        # One item per shared target, capped so a promiscuous drug cannot swamp
+        # the dimension by target count alone.
+        for target in shared[:10]:
             evidence_list.append(Evidence(
-                evidence_id=f"mkt_tam_{drug}_{indication}",
-                source_agent=EvidenceType.MARKET,
-                dimension=DimensionType.MARKET_POTENTIAL,
-                content=f"Total addressable market: ${tam:,.0f}",
-                confidence=0.7,
-                polarity="positive" if tam > 1e9 else "neutral",
-                metadata={"tam_usd": tam}
+                evidence_id=f"mol_target_{drug}_{indication}_{target}",
+                source_agent=EvidenceType.MOLECULAR,
+                dimension=DimensionType.MOLECULAR_RATIONALE,
+                content=f"Shared target {target} links {drug} to {indication}",
+                confidence=0.75,
+                polarity="positive",
+                metadata={"target": target}
             ))
 
-        opportunity_score = market_result.get("market_opportunity_score")
-        if opportunity_score is None:
-            opportunity_score = market_result.get("market_snapshot", {}).get("market_opportunity_score")
-        if isinstance(opportunity_score, (int, float)):
+        # KG-discovered candidates carry enrichment statistics from the traversal
+        # that proposed them. A significant q-value is independent evidence that
+        # the bridging genes are not a coincidence of disease gene-set size.
+        discovery = molecular_result.get("discovery_evidence") or {}
+        q_value = discovery.get("q_value")
+        if q_value is not None:
+            fold = discovery.get("fold_enrichment", 0.0)
+            n_genes = discovery.get("n_bridging_genes", 0)
             evidence_list.append(Evidence(
-                evidence_id=f"mkt_opportunity_{drug}_{indication}",
-                source_agent=EvidenceType.MARKET,
-                dimension=DimensionType.MARKET_POTENTIAL,
-                content=f"Market opportunity score: {opportunity_score:.2f}",
-                confidence=0.75,
-                polarity="positive" if opportunity_score >= 0.7 else ("negative" if opportunity_score < 0.4 else "neutral"),
-                metadata={"market_opportunity_score": opportunity_score}
+                evidence_id=f"mol_enrich_{drug}_{indication}",
+                source_agent=EvidenceType.MOLECULAR,
+                dimension=DimensionType.MOLECULAR_RATIONALE,
+                content=(
+                    f"{n_genes} bridging genes, {fold:.1f}x enrichment "
+                    f"(BH q={q_value:.2e} over {discovery.get('n_tests', 0)} tested diseases)"
+                ),
+                confidence=0.85,
+                polarity="positive" if q_value <= 0.05 else "neutral",
+                metadata={
+                    "q_value": q_value,
+                    "p_value": discovery.get("p_value"),
+                    "fold_enrichment": fold,
+                    "n_bridging_genes": n_genes,
+                    "n_tests": discovery.get("n_tests"),
+                }
             ))
-        
-        # Competitive intensity
-        competitor_count = market_result.get("competitor_count")
-        if competitor_count is None:
-            competitor_count = len(market_result.get("competitors", []))
-        if competitor_count is None:
-            competitor_count = 0
-        evidence_list.append(Evidence(
-            evidence_id=f"mkt_comp_{drug}_{indication}",
-            source_agent=EvidenceType.MARKET,
-            dimension=DimensionType.MARKET_POTENTIAL,
-            content=f"Competitive landscape: {competitor_count} competitors",
-            confidence=0.75,
-            polarity="negative" if competitor_count > 10 else "neutral",
-            metadata={"competitor_count": competitor_count}
-        ))
-        
+
         return evidence_list
-    
+
     def ingest_literature_evidence(self, drug: str, indication: str, lit_result: Dict) -> List[Evidence]:
         """Process literature agent results"""
         evidence_list = []
@@ -390,7 +435,7 @@ class EvidenceAggregator:
         evidence_list.append(Evidence(
             evidence_id=f"lit_count_{drug}_{indication}",
             source_agent=EvidenceType.LITERATURE,
-            dimension=DimensionType.MARKET_POTENTIAL,
+            dimension=DimensionType.LITERATURE_CROWDING,
             content=f"Recent literature volume: {pub_count} publications",
             confidence=0.55,
             polarity="negative" if pub_count > 50 else ("neutral" if pub_count >= 10 else "positive"),
@@ -401,7 +446,7 @@ class EvidenceAggregator:
             evidence_list.append(Evidence(
                 evidence_id=f"lit_comp_{drug}_{indication}",
                 source_agent=EvidenceType.LITERATURE,
-                dimension=DimensionType.MARKET_POTENTIAL,
+                dimension=DimensionType.LITERATURE_CROWDING,
                 content=f"Competition index score: {competition_score:.2f}",
                 confidence=0.6,
                 polarity="positive" if competition_score >= 0.8 else ("negative" if competition_score < 0.4 else "neutral"),
@@ -419,19 +464,34 @@ class EvidenceAggregator:
                 metadata={"sentiment_score": sentiment_score}
             ))
         
-        # Key findings
+        # Key findings.
+        #
+        # These used to land in MOLECULAR_RATIONALE with polarity hardcoded to
+        # "positive", which meant the mechanism dimension was scored by counting
+        # how many papers mentioned the pair — every finding raised it and none
+        # could lower it, whether or not the finding supported the hypothesis.
+        # Mechanism is now scored from the molecular agent
+        # (ingest_molecular_evidence); these are literature, so they go to the
+        # literature dimension with polarity taken from the corpus sentiment.
+        if isinstance(sentiment_score, (int, float)):
+            findings_polarity = ("positive" if sentiment_score >= 0.7
+                                 else "negative" if sentiment_score < 0.4 else "neutral")
+        else:
+            # No sentiment measured — a finding's existence is not evidence of
+            # its direction, so it must not count as support.
+            findings_polarity = "neutral"
         findings = lit_result.get("key_findings", [])
         for idx, finding in enumerate(findings[:5]):
             evidence_list.append(Evidence(
                 evidence_id=f"lit_find_{drug}_{indication}_{idx}",
                 source_agent=EvidenceType.LITERATURE,
-                dimension=DimensionType.MOLECULAR_RATIONALE,
+                dimension=DimensionType.CLINICAL_EVIDENCE,
                 content=str(finding),  # ensure serialization-safe
                 confidence=0.65,
-                polarity="positive",
-                metadata={"finding": finding}
+                polarity=findings_polarity,
+                metadata={"finding": finding, "sentiment_score": sentiment_score}
             ))
-        
+
         return evidence_list
     
     def aggregate_all(
@@ -443,17 +503,17 @@ class EvidenceAggregator:
         """Aggregate evidence from all available agents"""
         all_evidence = []
         
+        if "molecular" in agent_results:
+            all_evidence.extend(self.ingest_molecular_evidence(drug, indication, agent_results["molecular"]))
+
         if "clinical" in agent_results:
             all_evidence.extend(self.ingest_clinical_evidence(drug, indication, agent_results["clinical"]))
-        
+
         if "safety" in agent_results:
             all_evidence.extend(self.ingest_safety_evidence(drug, indication, agent_results["safety"]))
         
         if "patent" in agent_results:
             all_evidence.extend(self.ingest_patent_evidence(drug, indication, agent_results["patent"]))
-        
-        if "market" in agent_results:
-            all_evidence.extend(self.ingest_market_evidence(drug, indication, agent_results["market"]))
         
         if "literature" in agent_results:
             all_evidence.extend(self.ingest_literature_evidence(drug, indication, agent_results["literature"]))
@@ -694,25 +754,49 @@ class ScoringEngine:
         dimension_scores: List[DimensionScore],
         constraints: List[Constraint]
     ) -> Tuple[float, float]:
-        """Compute composite feasibility score and confidence"""
+        """
+        Compute composite feasibility score and confidence.
+
+        Only dimensions that actually have evidence contribute. `score_dimension`
+        returns a placeholder `score=0.5, confidence=0.0` for an empty dimension,
+        and averaging those in at full weight injects a constant into every
+        composite — it is not a measurement, it is the absence of one. With
+        REGULATORY_PATH having no feeder at all, that silently pinned a fixed
+        fraction of every reported score to 0.5 regardless of the evidence.
+
+        Weights are renormalised over the dimensions that scored, so a candidate
+        is judged on what is known about it rather than being pulled toward the
+        midpoint by what is not.
+        """
         # Apply vetos first
         if any(c.is_violated for c in constraints):
             return 0.0, 1.0  # Zero score with high confidence if constraint violated
-        
-        # Weighted average of dimension scores
+
+        scored = [d for d in dimension_scores if d.evidence_count > 0]
+        if not scored:
+            # Nothing was measured. 0.5 is the honest answer here precisely
+            # because it is reported with zero confidence.
+            logger.warning("No dimension had any evidence — composite is undefined")
+            return 0.5, 0.0
+
+        skipped = [d.dimension.value for d in dimension_scores if d.evidence_count == 0]
+        if skipped:
+            logger.info(f"Dimensions with no evidence, excluded from composite: {', '.join(skipped)}")
+
+        # Weighted average over scored dimensions only
         total_weight = 0.0
         weighted_sum = 0.0
         confidence_sum = 0.0
-        
-        for dim_score in dimension_scores:
+
+        for dim_score in scored:
             weight = DIMENSION_WEIGHTS.get(dim_score.dimension, 0.1)
             weighted_sum += weight * dim_score.score
             total_weight += weight
             confidence_sum += dim_score.confidence
-        
+
         composite = weighted_sum / total_weight if total_weight > 0 else 0.5
-        avg_confidence = confidence_sum / len(dimension_scores) if dimension_scores else 0.0
-        
+        avg_confidence = confidence_sum / len(scored)
+
         return composite, avg_confidence
     
     def score_all_dimensions(self, evidence: List[Evidence]) -> List[DimensionScore]:
@@ -734,22 +818,9 @@ class ContradictionDetector:
     """Detect contradictions in evidence"""
     
     def __init__(self):
-        self.llm = None
-        self.use_llm = False
-        
-        # Try Groq first
-        if LANGCHAIN_AVAILABLE and os.getenv("USE_GROQ") == "true" and os.getenv("GROQ_API_KEY"):
-            try:
-                self.llm = ChatGroq(
-                    model="llama-3.1-8b-instant",
-                    temperature=0.0,
-                    api_key=os.getenv("GROQ_API_KEY")
-                )
-                self.use_llm = True
-                logger.info("Using Groq for contradiction detection")
-            except Exception as e:
-                logger.warning(f"Failed to initialize Groq: {e}")
-        
+        self.llm = get_llm("reasoning_synthesis")
+        self.use_llm = self.llm is not None
+
         if not self.use_llm:
             logger.warning("No LLM available, using rule-based contradiction detection")
     
@@ -794,22 +865,9 @@ class ExplainabilityModule:
     """Generate human-readable explanations"""
     
     def __init__(self):
-        self.llm = None
-        self.use_llm = False
-        
-        # Try Groq first
-        if LANGCHAIN_AVAILABLE and os.getenv("USE_GROQ") == "true" and os.getenv("GROQ_API_KEY"):
-            try:
-                self.llm = ChatGroq(
-                    model="llama-3.1-8b-instant",
-                    temperature=0.3,
-                    api_key=os.getenv("GROQ_API_KEY")
-                )
-                self.use_llm = True
-                logger.info("Using Groq for explanation generation")
-            except Exception as e:
-                logger.warning(f"Failed to initialize Groq: {e}")
-        
+        self.llm = get_llm("reasoning_explanation")
+        self.use_llm = self.llm is not None
+
         if not self.use_llm:
             logger.warning("No LLM available, using template-based explanations")
     
@@ -874,7 +932,7 @@ Explain: Why this score? What are the key strengths and concerns? What's the ove
 """
         
         try:
-            response = self.llm.invoke([HumanMessage(content=prompt)])
+            response = self.llm.invoke(prompt)
             return response.content.strip()
         except Exception as e:
             logger.error(f"LLM explanation failed: {e}")
@@ -1019,8 +1077,8 @@ class ReasoningAgent:
         Determine decision level using TIERED LOGIC (Master Plan Priority #2)
         Replace weighted scoring with explicit tier assignment.
         
-        Tier 1 (CONFIRMED): mol > 0.4 AND lit in [A,B] AND safe > 0.7 AND clin exists
-        Tier 2 (PLAUSIBLE): mol > 0.2 AND safe > 0.5
+        Tier 1 (CONFIRMED): mechanism AND lit in [A,B] AND safe > 0.7 AND clin exists
+        Tier 2 (PLAUSIBLE): mechanism AND safe > 0.5
         Tier 3 (SPECULATIVE): literature.paper_count >= 3
         Else: INSUFFICIENT_EVIDENCE
         
@@ -1063,6 +1121,15 @@ class ReasoningAgent:
 
         molecular_result = agent_results.get("molecular", {})
         molecular_score = float(molecular_result.get("overlap_score", 0.0))
+        # Tier rules test whether a mechanistic link exists, not how strong it is.
+        # They used to do that by thresholding overlap_score at 0.4 / 0.2, which
+        # worked only because that score saturated at 1.0 on any intersection and
+        # was 0.0 otherwise. overlap_score is now a real proportion, so those
+        # thresholds would silently reject candidates that previously passed;
+        # the boolean states the intended criterion directly (REPORT.md §6.8).
+        # Fall back to the old threshold for payloads from before the fix.
+        has_mechanism = bool(molecular_result.get(
+            "has_mechanistic_overlap", molecular_score > 0.2))
 
         safety_score = float(safety_result.get("safety_score", 0.5))
 
@@ -1095,16 +1162,17 @@ class ReasoningAgent:
             else:
                 literature_grade = "E"
 
-        logger.info(f"Tier Assessment | mol={molecular_score:.2f} lit={literature_grade} "
+        logger.info(f"Tier Assessment | mol={molecular_score:.3f} "
+                    f"mechanism={'yes' if has_mechanism else 'no'} lit={literature_grade} "
                     f"safe={safety_score:.2f} clin={clinical_score:.2f} papers={paper_count}")
         
         # ========== TIERED DECISION LOGIC ==========
         
         # Tier 1: CONFIRMED - Strong evidence across all dimensions
-        # mol > 0.4 AND lit in [A,B] AND safe > 0.7 AND clin exists
-        if (molecular_score > 0.4 and 
-            literature_grade in ["A", "B"] and 
-            safety_score > 0.7 and 
+        # mechanism exists AND lit in [A,B] AND safe > 0.7 AND clin exists
+        if (has_mechanism and
+            literature_grade in ["A", "B"] and
+            safety_score > 0.7 and
             clinical_score > 0.0):  # Clinical evidence exists
             
             # If safety hard_stop, escalate instead of confirming
@@ -1116,8 +1184,8 @@ class ReasoningAgent:
             return DecisionLevel.TIER_1_CONFIRMED
         
         # Tier 2: PLAUSIBLE - Moderate molecular + safety evidence
-        # mol > 0.2 AND safe > 0.5
-        if molecular_score > 0.2 and safety_score > 0.5:
+        # mechanism exists AND safe > 0.5
+        if has_mechanism and safety_score > 0.5:
             # If safety hard_stop, escalate
             if safety_result.get("hard_stop", False):
                 logger.info("✅ TIER 2 criteria met, but ESCALATING due to safety hard_stop")

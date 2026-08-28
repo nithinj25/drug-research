@@ -207,16 +207,13 @@ async def discover_indications(request: DrugOnlyRequest):
       3. Return top 5 candidates ranked by mechanistic_score
     
     Phase 2 - EVALUATION (for each candidate):
-      1. MolecularAgent (Stage 1 gate: overlap < 0.15 → REJECT)
+      1. MolecularAgent (Stage 1 gate: no shared target → REJECT)
       2. PatentAgent (Stage 2 gate: blocking patent → BLOCK)
       3. LiteratureAgent
       4. SafetyAgent (Stage 3 gate: hard_stop → ESCALATE but continue)
       5. ClinicalAgent
-      6. MarketAgent
-      7. RegulatoryAgent
-      8. EXIMAgent
-      9. BiomarkerAgent
-     10. ReasoningAgent → Assign tier
+      6. BiomarkerAgent (unscored metadata)
+      7. ReasoningAgent → Assign tier
     
     Args:
         request: DrugOnlyRequest with drug_name (no indication required)
@@ -265,7 +262,14 @@ async def discover_indications(request: DrugOnlyRequest):
                     'rotate': ml_scores.get('rotate_score'),
                     'hgtdr': ml_scores.get('hgtdr_score'),
                     'meta': ml_scores.get('meta_score'),
+                    'kg_backend': ml_scores.get('kg_backend'),
+                    # ml_available alone was misleading: it could read true while
+                    # the scores were discarded. affects_composite is the one that
+                    # says whether any of this changed the ranking.
                     'ml_available': ml_scores.get('ml_available', False),
+                    'ml_blended': ml_scores.get('ml_blended', False),
+                    'affects_composite': ml_scores.get('affects_composite', False),
+                    'models_used': ml_scores.get('models_used', 0),
                     'mechanistic_paths': expl.get('chain_text', ''),
                     'n_paths': expl.get('n_paths', 0),
                 })
@@ -473,14 +477,8 @@ async def get_agents_info():
         "patent_agent": {
             "name": "Patent Agent",
             "description": "Searches patent databases for IP landscape analysis",
-            "sources": ["USPTO", "EPO", "WIPO"],
+            "sources": ["USPTO PatentsView"],
             "dimension": "patent"
-        },
-        "market_agent": {
-            "name": "Market Agent",
-            "description": "Analyzes market opportunity and competitive landscape",
-            "sources": ["IQVIA", "GlobalData"],
-            "dimension": "market"
         },
         "molecular_agent": {
             "name": "Molecular Agent",

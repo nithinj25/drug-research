@@ -1,7 +1,11 @@
 {
+  "_WARNING": "THESE NUMBERS ARE NOT CITABLE. Both protocols are closed-world: the DRKG TransE_l2 embeddings were trained on the same treatment edges used here as test data, so the metrics measure recall of memorised triples, not discovery performance. They are NOT comparable to the published_baselines in this file, which use held-out splits. Required before any figure here can be quoted: a time-split evaluation (train on edges known before a cutoff, test on pairs established after; GNBR's ~2017 corpus vintage gives a natural boundary). See REPORT.md 6.1.",
+  "citable": false,
   "protocol_A_kg_link_prediction": {
     "eval_protocol": "within-DOID-namespace (Hetionet CtD, closed-world recall)",
     "closed_world": true,
+    "citable": false,
+    "citation_warning": "NOT EVIDENCE OF DISCOVERY PERFORMANCE. The embeddings were trained on the same Hetionet::CtD edges used here as the test set, so this measures recall of memorised triples. It is not comparable to the published DRKG numbers, which use a held-out split. A time-split evaluation (train on edges before a cutoff, test on pairs established after) is required before any figure here can be quoted. See REPORT.md 6.1.",
     "n_evaluated": 755,
     "n_oov": 0,
     "n_candidates": 77,
@@ -13,6 +17,9 @@
   },
   "protocol_B_classification": {
     "eval_protocol": "cross-source (Hetionet CtD as positives, random negatives)",
+    "closed_world": true,
+    "citable": false,
+    "citation_warning": "NOT EVIDENCE OF DISCOVERY PERFORMANCE. Positives are training edges and negatives are random pairs, so this measures memorisation against an easy contrast. Not comparable to the PREDICT / TxGNN AUROCs listed alongside it, which use held-out splits. See REPORT.md 6.1.",
     "n_pairs": 1510,
     "auroc": 0.9995,
     "auprc": 0.9995

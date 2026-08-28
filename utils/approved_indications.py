@@ -111,27 +111,35 @@ APPROVED_DRUGS: Dict[Tuple[str, str], Dict] = {
 # Indication Normalization
 # ============================================================================
 
-# Map alternative names to canonical forms
+# Map alternative names to canonical forms.
+#
+# TRUE SYNONYMS ONLY. Entries that mapped a *specific* disease onto a *broader*
+# one were removed, because collapsing them made a genuine repurposing candidate
+# look like an already-approved indication and skipped its evaluation entirely:
+#
+#   "coronary artery disease" -> "cardiovascular disease"   (removed)
+#   "heart disease"           -> "cardiovascular disease"   (removed)
+#   "diabetes"                -> "type 2 diabetes"          (removed)
+#   "pulmonary hypertension"  -> "pulmonary arterial hypertension" (removed)
+#
+# Aspirin is approved for cardiovascular disease broadly; that does not make
+# aspirin -> coronary artery disease an approved indication, and it is exactly
+# the kind of candidate the pipeline exists to score. Narrowing is not synonymy.
 INDICATION_ALIASES: Dict[str, str] = {
     "ed": "erectile dysfunction",
     "impotence": "erectile dysfunction",
     "male erectile disorder": "erectile dysfunction",
-    
-    "diabetes": "type 2 diabetes",
-    "diabetes mellitus": "type 2 diabetes",
+
+    "diabetes mellitus type 2": "type 2 diabetes",
     "t2dm": "type 2 diabetes",
     "type ii diabetes": "type 2 diabetes",
-    
+
     "high cholesterol": "hyperlipidemia",
     "hypercholesterolemia": "hyperlipidemia",
-    "dyslipidemia": "hyperlipidemia",
-    
+
     "cvd": "cardiovascular disease",
-    "heart disease": "cardiovascular disease",
-    "coronary artery disease": "cardiovascular disease",
-    
+
     "pah": "pulmonary arterial hypertension",
-    "pulmonary hypertension": "pulmonary arterial hypertension",
 }
 
 
@@ -148,18 +156,38 @@ class ApprovedIndicationDetector:
     - True repurposing candidates (new indication)
     """
     
-    def __init__(self):
+    def __init__(self, enabled: bool = True):
+        """
+        Args:
+            enabled: when False, is_approved always returns False.
+
+                APPROVED_DRUGS is 11 hand-written pairs across 6 drugs — useful as
+                demo baselines, but not a source of truth. A hit short-circuits the
+                whole evaluation with a fixed composite of 0.95, so on any drug list
+                beyond those 6 it produces unearned scores for whatever happens to
+                collide with the table. Evaluation runs must leave this off and rely
+                on ChEMBL's approved_indications (max_phase_for_ind >= 4) instead,
+                which the candidate merge already filters against.
+        """
+        self.enabled = enabled
         self.approved_pairs = APPROVED_DRUGS
         self.indication_aliases = INDICATION_ALIASES
-        logger.info(f"ApprovedIndicationDetector: Loaded {len(self.approved_pairs)} approved drug-indication pairs")
-    
+        if enabled:
+            logger.info(f"ApprovedIndicationDetector: Loaded {len(self.approved_pairs)} approved drug-indication pairs")
+        else:
+            logger.info("ApprovedIndicationDetector: DISABLED (evaluation mode) — no baseline short-circuit")
+
     def is_approved(self, drug_name: str, indication: str) -> bool:
         """
         Check if drug-indication pair is FDA-approved.
-        
+
         Returns:
-            True if approved, False if repurposing candidate
+            True if approved, False if repurposing candidate (always False when
+            the detector is disabled).
         """
+        if not self.enabled:
+            return False
+
         drug_norm = self._normalize_drug(drug_name)
         indication_norm = self._normalize_indication(indication)
         
@@ -241,9 +269,17 @@ class ApprovedIndicationDetector:
 
 _detector = None
 
-def get_detector() -> ApprovedIndicationDetector:
-    """Get singleton detector instance"""
+def get_detector(enabled: bool = True) -> ApprovedIndicationDetector:
+    """
+    Get the singleton detector instance.
+
+    Args:
+        enabled: passed through on first construction. Callers that need the
+            short-circuit disabled for an evaluation run should use
+            ApprovedIndicationDetector(enabled=False) directly rather than relying
+            on which caller happened to build the singleton first.
+    """
     global _detector
     if _detector is None:
-        _detector = ApprovedIndicationDetector()
+        _detector = ApprovedIndicationDetector(enabled=enabled)
     return _detector

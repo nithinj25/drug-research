@@ -1,21 +1,57 @@
+# --- Agent stack / LLM ---
 langchain
 langgraph
 langchain-core
 langchain-openai
 langchain-groq
 langchain-community
+tiktoken
+sentence-transformers
+faiss-cpu
+
+# --- API / web ---
+fastapi
+uvicorn
+pydantic
 requests
+python-dotenv
+
+# --- Data / science ---
 numpy
 pandas
 scikit-learn
 rdkit
 biopython
 sqlalchemy
+
+# --- ML scoring layer ---
+# Without these the layer silently degrades: meta_learner.pkl is a pickled
+# XGBClassifier and cannot be unpickled unless xgboost is importable, which
+# disables the ML blend entirely and discards real DRKG scores.
+xgboost          # meta-learner (data/meta_learner.pkl)
+shap             # SHAP attributions in MLScoringLayer._compute_shap
+torch            # HGTDRScorer (data/hgtdr/hgtdr_checkpoint.pt)
+torch-geometric  # KnowledgeGraphBuilder HeteroData graphs
+
+# NOTE ON TORCH: plain `pip install torch` pulls the CUDA build on Linux —
+# ~3GB of nvidia-* packages. This project only does CPU inference on a 1.8MB
+# HGTDR checkpoint, so none of that is used. For a fast install:
+#
+#   pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
+#
+# or install torch first:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+#
+# On WSL with the project on /mnt/c, the CUDA build can take over an hour;
+# the CPU wheel takes a few minutes.
+
+# TxGNN is optional and NOT installable from PyPI in all environments.
+# See ml/txgnn_wrapper.py for weights setup:  pip install txgnn
+#   + weights from https://github.com/mims-harvard/TxGNN -> data/txgnn_weights/
+
+# --- Testing ---
 pytest
-python-dotenv
-pydantic
-fastapi
-uvicorn
-faiss-cpu
-sentence-transformers
-tiktoken
+
+# Statistical validation of BH-FDR and the hypergeometric test (tests/test_stats.py)
+scipy
+statsmodels

@@ -9,8 +9,36 @@ from ml.rotate_scorer import DRKGScorer, RotateScorer
 from ml.knowledge_graph_builder import KnowledgeGraphBuilder
 from ml.hgtdr_scorer import HGTDRScorer
 from ml.mechanistic_explainer import MechanisticExplainer
+from ml.feature_extraction import AGENT_FEATURE_NAMES, extract_agent_features
 
-_AGENT_FEATURE_NAMES = ['clinical_score', 'safety_score', 'literature_score', 'molecular_score', 'patent_score']
+# Re-exported under the old private name so nothing that imported it breaks.
+_AGENT_FEATURE_NAMES = AGENT_FEATURE_NAMES
+
+# ---------------------------------------------------------------------------
+# The shipped meta-learner is trained on FABRICATED features and must not move
+# any reported score.
+#
+# data/meta_learner.pkl was fitted on data/training_data.json, which was written
+# by scripts/build_ground_truth.py:to_feature_record. That function does not run
+# the agents — it draws all five "agent scores" from label-conditioned uniform
+# ranges (positives: molecular ~ U(0.20, 0.80); negatives: molecular ~ U(0.00,
+# 0.15), and so on). The drug-disease pairs are real DRKG triples, but the
+# features were generated *from the label*, so the model learned to invert a
+# synthetic distribution rather than to weigh evidence.
+#
+# Real agent features are nothing like that distribution: patent_score is
+# literally binary (0.0 or 1.0), molecular overlap was binary before the §6.8 fix
+# and is an uncalibrated proportion after it, and clinical_score is
+# min(1, trials/10), which clusters near zero. agent_meta is therefore an
+# out-of-distribution guess, and it was carrying 70% of meta_score and thus 28%
+# of every reported composite — the observed uniform downward drag on scores
+# (0.472 → 0.327, 0.485 → 0.366).
+#
+# While this is False, agent_meta is still computed and reported for
+# transparency, but only genuine model scores (DRKG / HGTDR / TxGNN) reach the
+# composite. Flip to True only after retraining on feature vectors harvested
+# from real pipeline runs. See REPORT.md §6.11.
+META_LEARNER_TRUSTED = False
 
 
 class MLScoringLayer:
@@ -18,14 +46,13 @@ class MLScoringLayer:
     Orchestrates TxGNN, HGTDR, and RotatE models plus an XGBoost meta-learner.
 
     Architecture:
-      - Meta-learner: always trained on 5 *agent* features (clinical, safety,
-        literature, molecular, patent). These are stable and don't depend on
-        whether external ML models are installed.
+      - Meta-learner: trained on 5 *agent* features (clinical, safety, literature,
+        molecular, patent). Currently NOT trusted — see META_LEARNER_TRUSTED above.
       - ML model scores (TxGNN, RotatE, HGTDR): blended in additively when a
         model is truly available AND its score is not a 0.5 fallback. This
         prevents fallback values from polluting the meta-learner.
-      - Final meta_score = 0.70 * agent_meta + 0.30 * ml_avg (when ML available),
-        or pure agent_meta otherwise.
+      - meta_score = ml_avg while the meta-learner is untrusted; once trusted,
+        0.70 * agent_meta + 0.30 * ml_avg.
     """
 
     def __init__(self):
@@ -102,14 +129,10 @@ class MLScoringLayer:
                 except Exception as e:
                     logger.warning(f"HGTDR score failed: {e}")
 
-            clinical_score   = min(1.0, agent_results.get('clinical', {}).get('trial_count', 0) / 10.0)
-            safety_score     = float(agent_results.get('safety', {}).get('safety_score', 0.5))
-            literature_score = float(agent_results.get('literature', {}).get(
-                'sentiment_score', agent_results.get('literature', {}).get('grade_score', 0.5)))
-            molecular_score  = float(agent_results.get('molecular', {}).get('overlap_score', 0.0))
-            patent_score     = 0.0 if agent_results.get('patent', {}).get('hard_veto') else 1.0
-
-            agent_features = [clinical_score, safety_score, literature_score, molecular_score, patent_score]
+            # Single definition, shared with the batch harvester. A second copy
+            # of this computation is how train/serve skew gets in — see
+            # ml/feature_extraction.py and tests/test_feature_extraction.py.
+            agent_features = extract_agent_features(agent_results)
 
             shap_explanation: Dict = {}
             fallback_used = True
@@ -139,15 +162,33 @@ class MLScoringLayer:
             # ----------------------------------------------------------
             # Step 2: blend in real KG + ML scores (only when not fallback)
             # ----------------------------------------------------------
+            # A real DRKG/HGTDR/TxGNN score is valid regardless of whether the
+            # meta-learner loaded — these are independent models. Gating the blend
+            # on `not fallback_used` meant a missing xgboost silently threw away
+            # genuine KG evidence, so the two are decoupled here. _reliable_ml_scores
+            # already excludes 0.5 fallbacks, which is what the gate was guarding.
             reliable_ml = self._reliable_ml_scores(txgnn_score, kg_score, hgtdr_score,
                                                     drug_name, disease_name)
-            if reliable_ml and not fallback_used:
+            ml_blended = bool(reliable_ml)
+            # agent_meta may only enter meta_score if the meta-learner both ran and
+            # is trustworthy. It is not (see META_LEARNER_TRUSTED), so meta_score
+            # currently carries the model consensus alone.
+            use_agent_meta = META_LEARNER_TRUSTED and not fallback_used
+            if ml_blended:
                 ml_avg = sum(reliable_ml) / len(reliable_ml)
-                meta_score = 0.70 * agent_meta + 0.30 * ml_avg
+                meta_score = (0.70 * agent_meta + 0.30 * ml_avg) if use_agent_meta else ml_avg
             else:
                 meta_score = agent_meta
 
-            ml_available = bool(reliable_ml)
+            ml_available = ml_blended
+            # meta_score is worth folding into the composite only when it carries
+            # signal the reasoning agent didn't already have. That means real KG/ML
+            # model scores. It previously also fired whenever the meta-learner ran
+            # (`or not fallback_used`), which pushed fabricated-feature output into
+            # every composite; and without real model scores meta_score is just a
+            # re-weighting of agent features the reasoning agent already used, so
+            # folding it in would double-count them either way.
+            affects_composite = ml_blended
             # Report which KG backend is active
             kg_backend = ("drkg" if self.drkg.available
                           else "rotate" if (self.rotate and self.rotate.available)
@@ -167,9 +208,22 @@ class MLScoringLayer:
                 'kg_backend':       kg_backend,
                 'hgtdr_score':      round(hgtdr_score, 4),
                 'meta_score':       round(meta_score, 4),
+                # Reported for transparency but excluded from meta_score while the
+                # meta-learner is untrusted.
+                'agent_meta':          round(agent_meta, 4),
+                'meta_learner_trusted': META_LEARNER_TRUSTED,
+                'agent_meta_used':      use_agent_meta,
                 'shap_explanation': shap_explanation,
+                # ml_available: >=1 model returned a real (non-0.5) score
+                # ml_blended:   those scores actually moved meta_score
+                # fallback_used: agent_meta came from the weighted average because
+                #                the meta-learner was unavailable (needs xgboost)
+                # affects_composite: caller should fold meta_score into its composite
                 'ml_available':     ml_available,
+                'ml_blended':       ml_blended,
                 'fallback_used':    fallback_used,
+                'affects_composite': affects_composite,
+                'models_used':      len(reliable_ml),
                 'explanation':      explanation,
                 # Backward-compat alias so existing callers don't break
                 'rotate_score':     round(kg_score, 4),
@@ -181,7 +235,11 @@ class MLScoringLayer:
                 'txgnn_score': 0.5, 'kg_score': 0.5, 'kg_backend': 'none',
                 'rotate_score': 0.5, 'hgtdr_score': 0.5,
                 'meta_score': 0.5, 'shap_explanation': {},
-                'ml_available': False, 'fallback_used': True,
+                'agent_meta': 0.5, 'meta_learner_trusted': META_LEARNER_TRUSTED,
+                'agent_meta_used': False,
+                'ml_available': False, 'ml_blended': False,
+                'fallback_used': True, 'affects_composite': False,
+                'models_used': 0,
                 'explanation': {}, 'error': str(e),
             }
 

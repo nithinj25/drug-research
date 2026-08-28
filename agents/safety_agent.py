@@ -25,6 +25,9 @@ import re
 import json
 import logging
 import requests
+
+# All outbound HTTP goes through utils.http_client for caching + rate limiting.
+from utils.http_client import get as http_get
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, UTC
 from typing import List, Dict, Any, Optional, Tuple
@@ -36,14 +39,8 @@ import math
 from dotenv import load_dotenv
 load_dotenv()
 
-# LangChain imports with fallback
-try:
-    from langchain_groq import ChatGroq
-    from langchain_openai import ChatOpenAI
-    from langchain_core.messages import HumanMessage, SystemMessage
-    LANGCHAIN_AVAILABLE = True
-except ImportError:
-    LANGCHAIN_AVAILABLE = False
+# LLM access goes through utils.llm_client, which imports langchain lazily.
+from utils.llm_client import get_llm, extract_json_objects
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -244,35 +241,9 @@ class MedDRAMapper:
     """Extract and normalize adverse events to MedDRA terms using Groq/OpenAI"""
     
     def __init__(self):
-        self.llm = None
-        self.use_llm = False
-        
-        # Try Groq first
-        if LANGCHAIN_AVAILABLE and os.getenv("USE_GROQ") == "true" and os.getenv("GROQ_API_KEY"):
-            try:
-                self.llm = ChatGroq(
-                    model="llama-3.1-8b-instant",
-                    temperature=0.0,
-                    api_key=os.getenv("GROQ_API_KEY")
-                )
-                self.use_llm = True
-                logger.info("Using Groq (llama-3.1-8b-instant) for AE extraction and MedDRA mapping")
-            except Exception as e:
-                logger.warning(f"Failed to initialize Groq: {e}")
-        
-        # Fallback to OpenAI
-        if not self.use_llm and LANGCHAIN_AVAILABLE and os.getenv("OPENAI_API_KEY"):
-            try:
-                self.llm = ChatOpenAI(
-                    model="gpt-4o-mini",
-                    temperature=0.0,
-                    api_key=os.getenv("OPENAI_API_KEY")
-                )
-                self.use_llm = True
-                logger.info("Using ChatOpenAI for AE extraction and MedDRA mapping")
-            except Exception as e:
-                logger.warning(f"Failed to initialize ChatOpenAI: {e}")
-        
+        self.llm = get_llm("safety_ae_extraction")
+        self.use_llm = self.llm is not None
+
         if not self.use_llm:
             logger.warning("No LLM API key found, using rule-based AE extraction")
         
@@ -334,14 +305,12 @@ Example: [{{"ae_term": "nausea", "meddra_term": "Nausea", "severity": "mild", "f
 """
         
         try:
-            response = self.llm.invoke([HumanMessage(content=prompt)])
+            response = self.llm.invoke(prompt)
             content = response.content.strip()
-            
+
             # Extract JSON from response
-            json_match = re.search(r'\[.*\]', content, re.DOTALL)
-            if json_match:
-                ae_list = json.loads(json_match.group(0))
-                
+            ae_list = extract_json_objects(content)
+            if ae_list is not None:
                 events = []
                 for idx, ae_data in enumerate(ae_list):
                     events.append(AdverseEvent(
@@ -356,9 +325,12 @@ Example: [{{"ae_term": "nausea", "meddra_term": "Nausea", "severity": "mild", "f
                     ))
                 return events
             else:
-                logger.warning("No JSON found in LLM response")
-                return []
-        
+                # Falls through to the lexicon rather than returning []: an
+                # unparseable reply is a parser failure, not evidence that the
+                # text contains no adverse events.
+                logger.warning("Unparseable LLM AE response; using lexicon")
+                return self._lexicon_extract_aes(text, drug_name, source)
+
         except Exception as e:
             logger.error(f"LLM AE extraction failed: {e}")
             return self._lexicon_extract_aes(text, drug_name, source)
@@ -396,35 +368,9 @@ class PKPDExtractor:
     """Extract pharmacokinetic/pharmacodynamic parameters using Groq/OpenAI"""
     
     def __init__(self):
-        self.llm = None
-        self.use_llm = False
-        
-        # Try Groq first
-        if LANGCHAIN_AVAILABLE and os.getenv("USE_GROQ") == "true" and os.getenv("GROQ_API_KEY"):
-            try:
-                self.llm = ChatGroq(
-                    model="llama-3.1-8b-instant",
-                    temperature=0.0,
-                    api_key=os.getenv("GROQ_API_KEY")
-                )
-                self.use_llm = True
-                logger.info("Using Groq for PK/PD parameter extraction")
-            except Exception as e:
-                logger.warning(f"Failed to initialize Groq: {e}")
-        
-        # Fallback to OpenAI
-        if not self.use_llm and LANGCHAIN_AVAILABLE and os.getenv("OPENAI_API_KEY"):
-            try:
-                self.llm = ChatOpenAI(
-                    model="gpt-4o-mini",
-                    temperature=0.0,
-                    api_key=os.getenv("OPENAI_API_KEY")
-                )
-                self.use_llm = True
-                logger.info("Using ChatOpenAI for PK/PD extraction")
-            except Exception as e:
-                logger.warning(f"Failed to initialize ChatOpenAI: {e}")
-        
+        self.llm = get_llm("safety_pkpd_extraction")
+        self.use_llm = self.llm is not None
+
         if not self.use_llm:
             logger.warning("No LLM API key found, using rule-based PK/PD extraction")
     
@@ -462,13 +408,11 @@ If none found, return empty array [].
 """
         
         try:
-            response = self.llm.invoke([HumanMessage(content=prompt)])
+            response = self.llm.invoke(prompt)
             content = response.content.strip()
             
-            json_match = re.search(r'\[.*\]', content, re.DOTALL)
-            if json_match:
-                params_list = json.loads(json_match.group(0))
-                
+            params_list = extract_json_objects(content)
+            if params_list is not None:
                 parameters = []
                 for param_data in params_list:
                     parameters.append(PKPDParameter(
@@ -481,8 +425,9 @@ If none found, return empty array [].
                     ))
                 return parameters
             else:
-                return []
-        
+                logger.warning("Unparseable LLM PK/PD response; using regex")
+                return self._regex_extract_pkpd(text, drug_name, source)
+
         except Exception as e:
             logger.error(f"LLM PK/PD extraction failed: {e}")
             return self._regex_extract_pkpd(text, drug_name, source)
@@ -626,7 +571,7 @@ class ClinicalTrialsConnector:
                 "pageSize": 10
             }
             
-            response = requests.get(self.BASE_URL, params=params, timeout=30)
+            response = http_get("clinicaltrials", self.BASE_URL, params=params, timeout=30)
             response.raise_for_status()
             
             data = response.json()
@@ -652,7 +597,7 @@ class DailyMedConnector:
             search_url = f"{self.BASE_URL}/services/v2/spls.json"
             params = {"drug_name": drug_name}
             
-            response = requests.get(search_url, params=params, timeout=30)
+            response = http_get("dailymed", search_url, params=params, timeout=30)
             response.raise_for_status()
             
             data = response.json()
@@ -661,7 +606,7 @@ class DailyMedConnector:
                 
                 # Fetch SPL XML
                 spl_url = f"{self.BASE_URL}/services/v2/spls/{setid}.xml"
-                spl_response = requests.get(spl_url, timeout=30)
+                spl_response = http_get("dailymed", spl_url, timeout=30)
                 spl_response.raise_for_status()
                 
                 logger.info(f"Fetched label for {drug_name}")
@@ -714,35 +659,9 @@ class SafetyScorer:
     """Compute safety feasibility score and risk flags"""
     
     def __init__(self):
-        self.llm = None
-        self.use_llm = False
-        
-        # Try Groq first
-        if LANGCHAIN_AVAILABLE and os.getenv("USE_GROQ") == "true" and os.getenv("GROQ_API_KEY"):
-            try:
-                self.llm = ChatGroq(
-                    model="llama-3.1-8b-instant",
-                    temperature=0.3,
-                    api_key=os.getenv("GROQ_API_KEY")
-                )
-                self.use_llm = True
-                logger.info("Using Groq for safety assessment summarization")
-            except Exception as e:
-                logger.warning(f"Failed to initialize Groq: {e}")
-        
-        # Fallback to OpenAI
-        if not self.use_llm and LANGCHAIN_AVAILABLE and os.getenv("OPENAI_API_KEY"):
-            try:
-                self.llm = ChatOpenAI(
-                    model="gpt-4o-mini",
-                    temperature=0.3,
-                    api_key=os.getenv("OPENAI_API_KEY")
-                )
-                self.use_llm = True
-                logger.info("Using ChatOpenAI for safety assessment")
-            except Exception as e:
-                logger.warning(f"Failed to initialize ChatOpenAI: {e}")
-        
+        self.llm = get_llm("safety_assessment")
+        self.use_llm = self.llm is not None
+
         if not self.use_llm:
             logger.warning("No LLM API key found, using rule-based safety scoring")
     
@@ -923,7 +842,7 @@ Focus on: major safety concerns, signal strength, and overall risk-benefit outlo
 """
         
         try:
-            response = self.llm.invoke([HumanMessage(content=prompt)])
+            response = self.llm.invoke(prompt)
             return response.content.strip()
         
         except Exception as e:

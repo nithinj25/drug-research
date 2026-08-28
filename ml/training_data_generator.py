@@ -16,6 +16,11 @@ class TrainingDataGenerator:
     """
     Generates training data for the XGBoost meta-learner.
 
+    WARNING: the feature vectors are mock (see generate_mock_features) — the agents
+    are never run. Anything trained here is quarantined by META_LEARNER_TRUSTED in
+    ml/ml_scoring_layer.py and cannot affect a reported score. Replace the mock
+    generator with a real agent harvest to make the meta-learner usable.
+
     The meta-learner is trained on exactly 5 agent-derived features:
       [clinical_score, safety_score, literature_score, molecular_score, patent_score]
 
@@ -60,7 +65,14 @@ class TrainingDataGenerator:
         self.ml_layer = MLScoringLayer()
 
     def generate_mock_features(self, drug: str, disease: str, label: int) -> dict:
-        """Generate 5-feature [clinical, safety, literature, molecular, patent] vector."""
+        """
+        Generate a MOCK 5-feature [clinical, safety, literature, molecular, patent]
+        vector. No agent is run — every value is drawn from a range picked by the
+        label, so the classes are separable by construction.
+
+        A meta-learner fitted on this cannot score real candidates; see
+        META_LEARNER_TRUSTED in ml/ml_scoring_layer.py and REPORT.md §6.11.
+        """
         rng = random.Random(hash(drug + disease) & 0x7FFFFFFF)
 
         if label == 1:

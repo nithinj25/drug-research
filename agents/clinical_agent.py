@@ -16,6 +16,9 @@ from datetime import datetime, timezone, UTC
 import uuid
 import logging
 import requests
+
+# All outbound HTTP goes through utils.http_client for caching + rate limiting.
+from utils.http_client import get as http_get
 import json
 from abc import ABC, abstractmethod
 import os
@@ -27,17 +30,30 @@ try:
 except ImportError:
     pass
 
-# LangChain imports
-try:
-    from langchain_openai import ChatOpenAI
-    from langchain_groq import ChatGroq
-    from langchain_community.vectorstores import FAISS
-    from langchain_text_splitters import RecursiveCharacterTextSplitter
-    from langchain_core.documents import Document
-    from langchain_core.embeddings import Embeddings
-    LANGCHAIN_AVAILABLE = True
-except ImportError:
-    LANGCHAIN_AVAILABLE = False
+# LLM access goes through utils.llm_client, which imports langchain lazily.
+from utils.llm_client import get_llm
+
+# The vector-store pieces are imported on first use rather than at module
+# scope. On a network filesystem these imports cost minutes, and they are only
+# needed by TrialIndexManager -- not by the scoring paths or the test suite.
+_LC = {}
+
+
+def _langchain_vectorstore():
+    """Import FAISS/splitter/Document once, on demand. {} if unavailable."""
+    if not _LC:
+        try:
+            from langchain_community.vectorstores import FAISS
+            from langchain_core.documents import Document
+            from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+            _LC.update(
+                FAISS=FAISS, Document=Document,
+                RecursiveCharacterTextSplitter=RecursiveCharacterTextSplitter,
+            )
+        except ImportError:
+            _LC["unavailable"] = True
+    return {} if _LC.get("unavailable") else _LC
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -205,7 +221,7 @@ class ClinicalTrialsGovConnector(TrialSourceConnector):
                 "pageSize": max(1, min(limit, 100)),
                 "countTotal": "true",
             }
-            response = requests.get(f"{self.base_url}/studies", params=params, timeout=30)
+            response = http_get("clinicaltrials", f"{self.base_url}/studies", params=params, timeout=30)
             response.raise_for_status()
             payload = response.json()
             studies = payload.get("studies", [])
@@ -219,7 +235,7 @@ class ClinicalTrialsGovConnector(TrialSourceConnector):
         logger.info(f"Fetching trial details for {trial_id}")
 
         try:
-            response = requests.get(f"{self.base_url}/studies/{trial_id}", timeout=30)
+            response = http_get("clinicaltrials", f"{self.base_url}/studies/{trial_id}", timeout=30)
             response.raise_for_status()
             payload = response.json()
             return payload.get("study", payload)
@@ -559,28 +575,9 @@ class NERAttributeExtractor:
             "metformin": ["glucophage", "fortamet"],
         }
         
-        # Initialize LangChain LLM for NER
-        self.use_llm = False
-        self.llm = None
-        
-        # Try Groq first if enabled
-        if LANGCHAIN_AVAILABLE and os.getenv("USE_GROQ") and os.getenv("GROQ_API_KEY"):
-            try:
-                self.llm = ChatGroq(model="llama-3.1-8b-instant", temperature=0)
-                self.use_llm = True
-                logger.info("NERAttributeExtractor: Using Groq (llama-3.1-8b-instant) for entity extraction")
-            except Exception as e:
-                logger.warning(f"NERAttributeExtractor: Failed to initialize Groq: {e}")
-        
-        # Fallback to OpenAI if Groq not available
-        if not self.use_llm and LANGCHAIN_AVAILABLE and os.getenv("OPENAI_API_KEY"):
-            try:
-                self.llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
-                self.use_llm = True
-                logger.info("NERAttributeExtractor: Using ChatOpenAI for entity extraction")
-            except Exception as e:
-                logger.warning(f"NERAttributeExtractor: Failed to initialize ChatOpenAI: {e}")
-        
+        self.llm = get_llm("clinical_ner")
+        self.use_llm = self.llm is not None
+
         if not self.use_llm:
             logger.warning("NERAttributeExtractor: No LLM API key, using lexicon fallback")
     
@@ -884,28 +881,9 @@ class TrialEvidenceSummarizer:
     """
     
     def __init__(self):
-        # Initialize LangChain LLM for summarization
-        self.use_llm = False
-        self.llm = None
-        
-        # Try Groq first if enabled
-        if LANGCHAIN_AVAILABLE and os.getenv("USE_GROQ") and os.getenv("GROQ_API_KEY"):
-            try:
-                self.llm = ChatGroq(model="llama-3.1-8b-instant", temperature=0.5)
-                self.use_llm = True
-                logger.info("TrialEvidenceSummarizer: Using Groq (llama-3.1-8b-instant) for summarization")
-            except Exception as e:
-                logger.warning(f"TrialEvidenceSummarizer: Failed to initialize Groq: {e}")
-        
-        # Fallback to OpenAI if Groq not available
-        if not self.use_llm and LANGCHAIN_AVAILABLE and os.getenv("OPENAI_API_KEY"):
-            try:
-                self.llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.5)
-                self.use_llm = True
-                logger.info("TrialEvidenceSummarizer: Using ChatOpenAI for summarization")
-            except Exception as e:
-                logger.warning(f"TrialEvidenceSummarizer: Failed to initialize ChatOpenAI: {e}")
-        
+        self.llm = get_llm("clinical_trial_summary")
+        self.use_llm = self.llm is not None
+
         if not self.use_llm:
             logger.warning("TrialEvidenceSummarizer: No LLM API key, using template fallback")
     
@@ -1036,11 +1014,12 @@ class TrialIndexManager:
         self.relational_store: Dict[str, TrialRecord] = {}  # Postgres mock
         self.evidence_store: Dict[str, EvidenceSummary] = {}  # Postgres mock
         self.vector_store = None  # FAISS vector store
-        self.text_splitter = RecursiveCharacterTextSplitter(
+        lc = _langchain_vectorstore()
+        self.text_splitter = lc["RecursiveCharacterTextSplitter"](
             chunk_size=300,
             chunk_overlap=30,
             length_function=len,
-        ) if LANGCHAIN_AVAILABLE else None
+        ) if lc else None
         logger.info("TrialIndexManager: Initialized with FAISS support")
     
     def store_trial(self, trial: TrialRecord):
@@ -1048,7 +1027,8 @@ class TrialIndexManager:
         self.relational_store[trial.trial_id] = trial
         
         # Add to vector store for semantic search
-        if LANGCHAIN_AVAILABLE and self.text_splitter:
+        lc = _langchain_vectorstore()
+        if lc and self.text_splitter:
             try:
                 # Combine trial metadata and outcomes for embedding
                 drug_name = trial.drug_names[0] if trial.drug_names else "Unknown Drug"
@@ -1057,7 +1037,7 @@ class TrialIndexManager:
                 if trial.primary_outcomes:
                     trial_text += f"Primary Outcome: {trial.primary_outcomes[0].measure}. "
                 
-                doc = Document(
+                doc = lc["Document"](
                     page_content=trial_text,
                     metadata={
                         'trial_id': trial.trial_id,
@@ -1073,7 +1053,7 @@ class TrialIndexManager:
                     try:
                         from langchain_community.embeddings.fake import FakeEmbeddings
                         fake_embedder = FakeEmbeddings(size=384)
-                        self.vector_store = FAISS.from_documents([doc], embedding=fake_embedder)
+                        self.vector_store = lc["FAISS"].from_documents([doc], embedding=fake_embedder)
                     except Exception as e:
                         logger.warning(f"Could not initialize FAISS: {e}, skipping vector store")
                 else:
@@ -1096,8 +1076,9 @@ class TrialIndexManager:
         results = [t for t in self.relational_store.values() 
                    if drug_name.lower() in [d.lower() for d in t.drug_names]]
         
-        # Semantic search if vector store available
-        if LANGCHAIN_AVAILABLE and self.vector_store:
+        # Semantic search if vector store available. A non-None vector_store
+        # already implies langchain imported successfully.
+        if self.vector_store:
             try:
                 query_docs = self.vector_store.similarity_search(f"trials for {drug_name}", k=5)
                 semantic_trial_ids = [doc.metadata.get('trial_id') for doc in query_docs]
