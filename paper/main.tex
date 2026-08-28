@@ -1,0 +1,851 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{Beyond Link Prediction: Multi-Agent Translational\\
+Feasibility Screening of Knowledge Graph\\
+Drug Repurposing Candidates}
+
+\author{\IEEEauthorblockN{1\textsuperscript{st} Nithin J}
+\IEEEauthorblockA{\textit{dept. name of organization} \\
+\textit{name of organization}\\
+City, Country \\
+nithinj326@gmail.com}
+\and
+\IEEEauthorblockN{2\textsuperscript{nd} Given Name Surname}
+\IEEEauthorblockA{\textit{dept. name of organization} \\
+\textit{name of organization}\\
+City, Country \\
+email address or ORCID}
+\and
+\IEEEauthorblockN{3\textsuperscript{rd} Given Name Surname}
+\IEEEauthorblockA{\textit{dept. name of organization} \\
+\textit{name of organization}\\
+City, Country \\
+email address or ORCID}
+}
+
+\maketitle
+
+\begin{abstract}
+Computational drug repurposing is dominated by link prediction: a biomedical
+knowledge graph is embedded, drug and disease nodes are scored, and a ranked list
+of predicted indications is reported. Such a list says nothing about whether a
+predicted indication can actually be developed. We present a two-phase pipeline
+that pairs open-ended candidate generation with automated translational
+feasibility screening. Phase one generates candidates by an ABC style traversal
+over a knowledge graph of 5.87 million triples, filtered by a hypergeometric
+enrichment test with Benjamini Hochberg correction, exclusion of pharmacokinetic
+edges, and a hub gene cap, then merges these with curated target to disease
+associations. Phase two passes every surviving candidate through seven
+specialised agents covering mechanistic overlap, patent freedom to operate,
+literature, safety, clinical evidence, pharmacogenomics and integrative
+reasoning; three of the seven act as gates that terminate evaluation early. On
+five approved drugs and 123 evaluated candidates, only one quarter survive the
+screen. Survival depends strongly on the generator: 58.1 percent of curated
+candidates survive against 14.1 percent of graph generated ones. Crucially, the
+knowledge graph embedding score does not predict survival, and among candidates
+that do survive the two generators are statistically indistinguishable in final
+score. We further report two defects that our own audit exposed, a saturating
+mechanistic overlap metric and a meta learner trained on label conditioned
+synthetic features, together with the fixes applied and the closed world leakage
+that renders our internal benchmark numbers uncitable. The contribution is a
+reusable feasibility screening layer, and evidence that predictive ranking and
+developability are largely independent axes.
+\end{abstract}
+
+\begin{IEEEkeywords}
+drug repurposing, knowledge graphs, multi-agent systems, literature-based
+discovery, translational feasibility, link prediction, freedom to operate
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+Bringing a new molecular entity to market costs upwards of a billion dollars and
+a decade of development. Drug repurposing, the identification of new therapeutic
+indications for compounds that have already cleared safety review, short-circuits
+much of that pipeline \cite{pushpakom,nosengo}. The best-known successes,
+sildenafil for erectile dysfunction and thalidomide for multiple myeloma, were
+serendipitous. The computational programme of the last decade has been to replace
+serendipity with systematic search.
+
+That programme has converged on a single problem formulation: link prediction
+over a biomedical knowledge graph. Entities and relations are embedded into a
+vector space \cite{transe,rotate}, and the plausibility of an unobserved
+\textit{treats} edge between a drug and a disease is read off from the geometry.
+Resources such as Hetionet \cite{hetionet} and the Drug Repurposing Knowledge
+Graph (DRKG) \cite{drkg}, and models such as TxGNN \cite{txgnn} and HGTDR
+\cite{hgtdr}, have made this formulation both standard and effective at what it
+measures.
+
+What it measures, however, is recall of edges of the same kind as those it was
+trained on. A ranked list of predicted indications is not a list of programmes a
+sponsor can start. Between a high embedding score and a viable development
+programme sit several independent screens: does a mechanistic rationale connect
+the drug's targets to the disease's genes, is the compound safe in the new
+patient population, does clinical evidence already exist, is the literature so
+crowded that the hypothesis is no longer novel, and is the proposed use free to
+operate against existing patents. The last of these is decisive in practice
+\cite{breckenridge} and almost entirely absent from the computational repurposing
+literature.
+
+This paper asks a question that the standard formulation cannot: \textit{of the
+candidates a knowledge graph proposes, what fraction survive translational
+feasibility screening, and is survival predicted by the model score that proposed
+them?} Answering it requires building the screen, so the system is a means as
+well as a contribution.
+
+\noindent Our contributions are:
+
+\begin{enumerate}
+\item A two-phase pipeline that couples open-ended candidate \emph{generation} by
+      ABC-style graph traversal with a seven-stage, gated \emph{feasibility
+      screen}, including an automated freedom-to-operate stage
+      (Section~\ref{sec:system}).
+\item A statistically corrected traversal: hypergeometric enrichment with
+      Benjamini--Hochberg control over the full family of reachable diseases,
+      pharmacokinetic edge exclusion, and a hub-gene promiscuity cap, each
+      motivated by an observed failure mode (Section~\ref{sec:phase1}).
+\item An empirical result on 123 evaluated candidates across five drugs: 25.2\%
+      survive the screen; graph-generated candidates survive at 14.1\% against
+      58.1\% for curated ones ($p = 4.4 \times 10^{-6}$); yet the DRKG embedding
+      score does \emph{not} predict survival ($r = 0.130$, $n = 43$, n.s.), and
+      surviving candidates from the two generators are indistinguishable in final
+      score (Section~\ref{sec:results}).
+\item A reproducibility harness --- per-run provenance manifests, atomic
+      resumable batch execution, a single shared feature definition --- and a
+      self-audit reporting two defects it exposed, the fixes applied, and why our
+      own closed-world benchmark numbers must not be cited
+      (Sections~\ref{sec:impl} and \ref{sec:audit}).
+\end{enumerate}
+
+\section{Related Work}
+
+\subsection{Knowledge graph embedding for repurposing}
+Hetionet \cite{hetionet} established that systematic integration of heterogeneous
+biomedical resources supports drug prioritisation. DRKG \cite{drkg} extended this
+to 97{,}238 entities and 5.87M triples drawn from seven sources, and shipped
+pretrained TransE$_{l2}$ embeddings. TxGNN \cite{txgnn} targets the zero-shot
+setting, predicting for diseases with no known treatment. HGTDR \cite{hgtdr}
+applies a heterogeneous graph transformer to the same task. All are evaluated by
+ranking metrics over held-out \textit{treats} edges; none evaluate whether a
+top-ranked prediction is developable.
+
+\subsection{Literature-based discovery}
+Swanson's ABC paradigm \cite{swanson} connects a finding in one literature
+($A \rightarrow B$) to a finding in another ($B \rightarrow C$) to hypothesise an
+untested $A \rightarrow C$ link. Our traversal is a graph-native ABC search, and
+this is more than an analogy: all 95{,}170 gene-to-disease edges in DRKG derive
+from GNBR \cite{gnbr}, itself text-mined from PubMed abstracts. Every mechanistic
+path the system proposes therefore joins a claim from one body of literature to a
+claim from another.
+
+\subsection{Multi-agent systems for scientific reasoning}
+Decomposing a task across specialised, tool-using agents \cite{react,autogen} has
+become a standard pattern for workflows requiring heterogeneous evidence. We
+adopt it not for autonomy but for \emph{auditability}: each of the seven stages
+emits a separately inspectable report, so a rejection can be attributed to a
+specific screen rather than to an opaque aggregate.
+
+\subsection{The feasibility gap}
+Freedom-to-operate is the standard first question in pharmaceutical business
+development and effectively absent from computational repurposing
+\cite{breckenridge}. We know of no prior system that applies patent, safety,
+clinical and literature screens automatically to machine-generated repurposing
+hypotheses and reports the resulting attrition.
+
+\section{System Architecture}
+\label{sec:system}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=3.0mm,
+  box/.style={draw, rounded corners=1.5pt, align=center, font=\scriptsize,
+              minimum height=5.0mm, text width=44mm, inner sep=1.5pt},
+  gate/.style={box, fill=black!10},
+  gen/.style={box, fill=black!4},
+  small/.style={gen, text width=26mm},
+  arr/.style={-{Latex[length=1.5mm]}, thin}
+]
+\node[gen] (drug)  {Drug name $\rightarrow$ ChEMBL target profile};
+\node[small, below=6mm of drug, xshift=-11mm] (ot)  {\textbf{Gen.~A}\\Open Targets (curated)};
+\node[small, below=6mm of drug, xshift=11mm]  (abc) {\textbf{Gen.~B}\\ABC traversal (DRKG)};
+\node[gen, below=20mm of drug] (merge) {Rank-interleaved merge $+$ novelty filter};
+\node[gate, below=of merge] (g1) {\textbf{S1 Molecular} --- \textsc{gate}: reject if no shared target};
+\node[gate, below=of g1]    (g2) {\textbf{S2 Patent} --- \textsc{gate}: veto if blocking family};
+\node[box,  below=of g2]    (s3) {\textbf{S3 Literature} --- PubMed / Europe PMC};
+\node[gate, below=of s3]    (g3) {\textbf{S4 Safety} --- \textsc{soft gate}: escalate on hard stop};
+\node[box,  below=of g3]    (s5) {\textbf{S5 Clinical} --- ClinicalTrials.gov};
+\node[box,  below=of s5]    (s6) {\textbf{S6 Biomarker} --- PharmGKB (unscored)};
+\node[box,  below=of s6]    (s7) {\textbf{S7 Reasoning} --- tier $+$ composite score};
+\draw[arr] (drug) -- (ot); \draw[arr] (drug) -- (abc);
+\draw[arr] (ot)  -- (merge); \draw[arr] (abc) -- (merge);
+\draw[arr] (merge) -- (g1); \draw[arr] (g1) -- (g2); \draw[arr] (g2) -- (s3);
+\draw[arr] (s3) -- (g3); \draw[arr] (g3) -- (s5); \draw[arr] (s5) -- (s6);
+\draw[arr] (s6) -- (s7);
+\end{tikzpicture}
+\caption{Two-phase architecture. Phase 1 (top) generates candidates from two
+independent sources. Phase 2 (bottom) screens each candidate through seven
+stages; shaded stages are gates that can terminate evaluation early.}
+\label{fig:arch}
+\end{figure}
+
+Fig.~\ref{fig:arch} shows the pipeline. Phase 1 produces a merged candidate list
+from two independent generators. Phase 2 screens each candidate through seven
+stages, three of which are gates. Gating is what makes the run tractable: the
+expensive stages (literature mining, clinical trial retrieval) are reached only by
+candidates that have already cleared mechanistic plausibility.
+
+\subsection{Knowledge base}
+The graph is DRKG \cite{drkg}: 97{,}238 entities, 107 relation types, 5.87M
+triples, with pretrained 400-dimensional TransE$_{l2}$ embeddings.
+Table~\ref{tab:kg} gives per-source triple counts measured directly from the
+distributed edge list. The critical structural property is stated in the final
+row: the gene-to-disease half of every mechanistic path comes exclusively from
+text mining.
+
+\begin{table}[t]
+\caption{DRKG composition, counted from the distributed edge list}
+\label{tab:kg}
+\begin{center}
+\begin{tabular}{|l|r|l|}
+\hline
+\textbf{Source} & \textbf{Triples} & \textbf{Character} \\
+\hline
+Hetionet \cite{hetionet} & 2{,}250{,}197 & curated integration \\
+STRING \cite{string}     & 1{,}496{,}708 & protein--protein \\
+DrugBank \cite{drugbank} & 1{,}424{,}790 & targets, enzymes \\
+GNBR \cite{gnbr}         & 335{,}369     & \textbf{text-mined} \\
+IntAct \cite{intact}     & 256{,}151     & molecular interactions \\
+bioRxiv                  & 84{,}756      & preprint-derived \\
+DGIdb \cite{dgidb}       & 26{,}290      & drug--gene \\
+\hline
+\multicolumn{3}{|l|}{\footnotesize 100\% of the 95{,}170 gene$\rightarrow$disease edges originate in GNBR.} \\
+\hline
+\end{tabular}
+\end{center}
+\end{table}
+
+\subsection{Phase 1: candidate generation}
+\label{sec:phase1}
+
+\textbf{Generator A (curated).} Open Targets \cite{opentargets} is queried for
+disease associations of the drug's known targets, resolved from ChEMBL
+\cite{chembl}. By construction this generator can only return diseases someone
+has already linked to that target.
+
+\textbf{Generator B (ABC traversal).} The traversal walks
+$\textit{drug} \rightarrow \textit{gene} \rightarrow \textit{disease}$ over DRKG
+and enumerates every disease reachable through a bridging gene. Raw traversal is
+unusable: reachability alone favours diseases with thousands of annotated genes.
+Three filters, each introduced in response to an observed failure, make the
+output interpretable.
+
+\emph{(i) Enrichment testing.} Let $N$ be the size of the gene universe, $K$ the
+number of genes annotated to the disease, $n$ the number of the drug's genes
+present in the universe, and $k$ the number of bridging genes observed. The
+probability of at least $k$ hits by chance is the hypergeometric survival
+function
+\begin{equation}
+p = \sum_{i=k}^{\min(K,n)}
+    \frac{\binom{K}{i}\binom{N-K}{n-i}}{\binom{N}{n}} ,
+\label{eq:hyper}
+\end{equation}
+and the effect size reported alongside it is the fold enrichment
+\begin{equation}
+f = \frac{k}{\,n K / N\,} .
+\label{eq:fold}
+\end{equation}
+
+\emph{(ii) Multiplicity control.} A single traversal tests every reachable
+disease, so a raw $p$-value cutoff cannot state a false discovery rate for the
+returned list. Benjamini--Hochberg correction \cite{bh} is applied over the whole
+test family and candidates are retained at $q \leq 0.05$. The family deliberately
+includes the drug's own approved indications; excluding them before correction
+would make the number of tests depend on how well studied the drug already is,
+rendering $q$-values incomparable across drugs.
+
+\emph{(iii) Semantic filters.} Pharmacokinetic edges are dropped: ``drug is
+metabolized by CYP3A4'' composed with ``CYP3A4 is associated with cancer'' is a
+metabolic coincidence, not a therapeutic hypothesis. ADME gene families (CYP,
+ABC, SLC, SLCO, UGT, SULT, NAT, GST, FMO and a small exact-match set) are
+excluded unless DrugBank annotates the gene as a target. Separately, bridging
+genes linked to more than 100 diseases are dropped: the median gene links to two,
+while hubs such as \textit{INS}, \textit{TNF} and \textit{IL6} link to 300--400
+and connect any drug to anything. The hypergeometric test corrects for hub
+\emph{diseases}; the promiscuity cap is the complementary control for hub
+\emph{genes}. A minimum of two independent bridging genes is required.
+
+\emph{(iv) Novelty filter.} Diseases with an existing
+$\textit{drug} \rightarrow \textit{disease}$ \textit{treats} edge are removed, so
+what survives is genuinely unlinked in the graph.
+
+Candidates are ranked by $-\log_{10} q$ plus a relation-specificity tie-break.
+Algorithm~\ref{alg:abc} states the procedure.
+
+\textbf{Merge policy.} The two candidate lists are \emph{interleaved by
+within-source rank}, never blended numerically. A curated association score and a
+hypergeometric $q$-value are not on a common scale, and averaging them would
+manufacture a quantity with no interpretation.
+
+\begin{algorithm}[t]
+\caption{ABC candidate generation}
+\label{alg:abc}
+\begin{algorithmic}[1]
+\STATE $G \leftarrow$ pharmacodynamic gene edges of drug $d$, union target list
+\STATE $G \leftarrow \{g \in G : \neg\textsc{IsAdme}(g) \wedge |D(g)| \leq 100\}$
+\STATE $H \leftarrow \emptyset$ \COMMENT{disease $\rightarrow$ bridging genes}
+\FORALL{$g \in G$ and $c \in D(g)$}
+  \STATE $H[c] \leftarrow H[c] \cup \{g\}$
+\ENDFOR
+\STATE $F \leftarrow \{c \in H : |H[c]| \geq 2 \wedge c \notin \textsc{NonDisease}\}$
+\FORALL{$c \in F$}
+  \STATE $p_c \leftarrow \textsc{HyperSf}(|H[c]|, N, K_c, |G \cap U|)$
+         \COMMENT{Eq.~\eqref{eq:hyper}}
+\ENDFOR
+\STATE $q \leftarrow \textsc{BenjaminiHochberg}(\{p_c\}_{c \in F})$
+\RETURN $\{c \in F : q_c \leq 0.05 \wedge \neg\textsc{KnownTreats}(d,c)\}$,
+        sorted by $q_c$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Phase 2: seven-stage feasibility screen}
+
+Each candidate passes through the stages of Table~\ref{tab:stages} in sequence.
+
+\begin{table}[t]
+\caption{The seven screening stages}
+\label{tab:stages}
+\begin{center}
+\begin{tabular}{|c|l|l|c|}
+\hline
+\textbf{\#} & \textbf{Stage} & \textbf{Evidence source} & \textbf{Gate} \\
+\hline
+1 & Molecular  & Open Targets, DRKG        & \textbf{hard} \\
+2 & Patent     & PatentsView               & \textbf{hard} \\
+3 & Literature & PubMed, Europe PMC        & --- \\
+4 & Safety     & DailyMed, curated CI list & \textbf{soft} \\
+5 & Clinical   & ClinicalTrials.gov        & --- \\
+6 & Biomarker  & PharmGKB \cite{pharmgkb}  & --- \\
+7 & Reasoning  & all of the above          & --- \\
+\hline
+\end{tabular}
+\end{center}
+\end{table}
+
+\textbf{Stage 1 (molecular, hard gate).} The drug's target set $T_d$ --- unioned
+with the bridging genes that generated the candidate, so that a graph-derived
+hypothesis is judged against the evidence that produced it --- is intersected
+with the disease gene set $T_c$ obtained independently from Open Targets. The
+graded overlap is the mean disease-association strength over the drug's targets,
+\begin{equation}
+\textit{overlap} = \frac{1}{|T_d|}\sum_{g \in T_d \cap T_c} s(g,c),
+\label{eq:overlap}
+\end{equation}
+where $s(g,c) \in [0,1]$ is the Open Targets association score. The gate itself
+tests $|T_d \cap T_c| \geq 1$, a presence test rather than a threshold on
+\eqref{eq:overlap}. Section~\ref{sec:audit} explains why.
+
+\textbf{Stage 2 (patent, hard gate).} Patent families covering the proposed use
+are retrieved and the gate is \emph{tri-state}: \textsc{clear} passes,
+\textsc{blocked} vetoes, and \textsc{unknown} passes but is recorded as
+\emph{skipped}, never as passed. The distinction matters --- a failed search and
+``no blocking patents found'' are different claims, and conflating them
+manufactures freedom to operate out of an API error.
+
+\textbf{Stage 4 (safety, soft gate).} A hard stop does not drop the candidate; it
+reclassifies it as requiring human review. Contraindication screening is
+conditioned on the target patient population.
+
+\textbf{Stage 7 (reasoning).} Two outputs are produced independently and may
+disagree. The composite score is a weighted mean over five dimensions with
+weights $0.35$ (clinical), $0.30$ (safety), $0.20$ (molecular), $0.10$ (patent)
+and $0.05$ (literature); dimensions with no supporting evidence are dropped and
+the remaining weights renormalised, rather than imputed at a neutral value. The
+model-informed composite is
+\begin{equation}
+S = 0.60\,S_{\text{reason}} + 0.40\,S_{\text{meta}},
+\label{eq:composite}
+\end{equation}
+applied only when at least one genuine model score exists; $S_{\text{meta}}$ is
+the mean of non-fallback DRKG and HGTDR scores. Models that cannot resolve a pair
+return a sentinel value, which is excluded before averaging rather than allowed to
+dilute the mean.
+
+The tier is a rule, evaluated in order over the evidence: \textsc{tier-1}
+requires mechanistic overlap, literature grade A or B, safety $> 0.7$ and at
+least one clinical trial; \textsc{tier-2} requires mechanistic overlap and safety
+$> 0.5$; \textsc{tier-3} requires at least three supporting papers; otherwise
+\textsc{insufficient-evidence}. Hard vetoes override.
+
+\section{Implementation and Reproducibility}
+\label{sec:impl}
+
+The system is approximately 15{,}900 lines of Python across agent, model and
+utility modules, with 276 offline unit tests. Four properties were required
+before any reported number could be trusted.
+
+\textbf{One HTTP path.} Every outbound request passes through a single client
+wrapping the cache and rate limiter. Measured live against ChEMBL, a cold request
+costs 1.55\,s and one network call; a warm request costs under 0.01\,s and none.
+Per-API hit and miss counters are recorded with every result.
+
+\textbf{Resumable, atomic batch execution.} Resume works by listing completed
+result files, which makes atomic writes a correctness requirement rather than a
+nicety: an interrupted serialisation would leave a truncated file that the resume
+scan counts as complete, silently shortening the batch with no error at any
+point. Every write goes through a temporary file and an atomic rename. A drug
+that raises is recorded as an error and retried, never as done.
+
+\textbf{Agent reuse.} Constructing the agent stack costs 390--604\,s on our
+hardware, dominated by loading 156\,MB of embeddings, a line scan over a 384\,MB
+edge list, and CUDA initialisation. One agent instance serves the whole batch; a
+process-per-drug design would pay that cost per drug.
+
+\textbf{Provenance.} Every result carries a run identifier, the git commit,
+whether the working tree was dirty, and SHA-256 digests of the graph, entity maps
+and model checkpoints. The manifest additionally records the dimension weights
+and trust flags \emph{read live from their owning modules}, since a restated
+snapshot would drift from the code. API key presence is recorded; values never
+are.
+
+\textbf{One feature definition.} The evaluation feature vector is computed by a
+single function shared by the scoring layer and the batch harvester, with a test
+asserting they reference the same function object. A duplicated feature
+definition is precisely the mechanism that produced the second defect of
+Section~\ref{sec:audit}.
+
+\section{Experimental Setup}
+
+We evaluate five approved drugs spanning distinct pharmacology and distinct
+repurposing histories: aspirin, sildenafil, metformin, minoxidil and thalidomide.
+All results below come from three batch runs executed at a single git commit,
+with per-run manifests recording the graph and model digests.
+
+Two quantities are measured for each candidate: the stage at which it exits, and
+its final tier and composite score. We treat a candidate as \emph{surviving} if
+its final tier is any tier assignment other than rejection. Because rejection can
+occur at the Stage 1 gate (no mechanistic overlap) or downstream (a
+population-critical safety constraint), the two are reported separately.
+
+Statistical tests are Fisher's exact test for the $2 \times 2$ survival
+contingency and a point-biserial correlation for the association between model
+score and survival.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Candidate generation}
+
+Table~\ref{tab:gen} reports generation and evaluation counts per drug. Across the
+five drugs, 123 candidates were evaluated: 92 (74.8\%) proposed only by the ABC
+traversal and 31 (25.2\%) only by Open Targets. \emph{No candidate was proposed
+by both.}
+
+That last figure is a defect, not a finding. Open Targets returns EFO disease
+labels and DRKG returns MeSH descriptors, and the deduplication currently matches
+exact strings, so the same disease under two vocabularies is counted twice.
+Corroboration is therefore systematically under-detected; an EFO--MeSH crosswalk
+is required before any agreement statistic can be reported.
+
+\begin{table}[t]
+\caption{Per-drug generation and evaluation}
+\label{tab:gen}
+\begin{center}
+\begin{tabular}{|l|r|rr|rr|}
+\hline
+& & \multicolumn{2}{c|}{\textbf{ABC (KG)}} & \multicolumn{2}{c|}{\textbf{Open Targets}} \\
+\textbf{Drug} & \textbf{Eval.} & \textbf{$n$} & \textbf{surv.} & \textbf{$n$} & \textbf{surv.} \\
+\hline
+Aspirin      & 35 & 25 & 10 & 10 & 10 \\
+Sildenafil   & 31 & 21 &  3 & 10 &  8 \\
+Metformin    & 22 & 21 &  0 &  1 &  0 \\
+Thalidomide  & 23 & 23 &  0 &  0 &  0 \\
+Minoxidil    & 12 &  2 &  0 & 10 &  0 \\
+\hline
+\textbf{Total} & \textbf{123} & \textbf{92} & \textbf{13} & \textbf{31} & \textbf{18} \\
+\hline
+\end{tabular}
+\end{center}
+\end{table}
+
+\subsection{Attrition through the screen}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\columnwidth, height=4.7cm,
+  ybar, bar width=8pt,
+  ymin=0, ymax=105,
+  ylabel={Candidates},
+  ylabel style={font=\footnotesize},
+  symbolic x coords={Proposed, Past Stage 1, Survived},
+  xtick=data,
+  tick label style={font=\footnotesize},
+  legend style={font=\footnotesize, at={(0.97,0.95)}, anchor=north east,
+                draw=none, fill=none},
+  nodes near coords, nodes near coords style={font=\tiny},
+  enlarge x limits=0.28,
+  ymajorgrids, grid style={dashed, black!15},
+  axis lines*=left,
+]
+\addplot+[fill=black!55, draw=black!55] coordinates
+  {(Proposed,92) (Past Stage 1,28) (Survived,13)};
+\addplot+[fill=black!20, draw=black!35] coordinates
+  {(Proposed,31) (Past Stage 1,18) (Survived,18)};
+\legend{ABC (KG), Open Targets}
+\end{axis}
+\end{tikzpicture}
+\caption{Attrition by generator. Graph-generated candidates are eliminated
+overwhelmingly at the Stage 1 mechanistic gate, and again downstream by safety
+constraints; curated candidates that clear Stage 1 are never rejected later in
+this sample.}
+\label{fig:funnel}
+\end{figure}
+
+Fig.~\ref{fig:funnel} and Table~\ref{tab:attrition} give the funnel. Of 123
+evaluated candidates, 77 (62.6\%) were rejected at the Stage 1 mechanistic gate
+and a further 15 downstream on a population-critical safety constraint, leaving
+31 survivors (25.2\%): 7 at \textsc{tier-1} and 24 at \textsc{tier-2}.
+
+\begin{table}[t]
+\caption{Attrition by generator}
+\label{tab:attrition}
+\begin{center}
+\begin{tabular}{|l|r|r|r|}
+\hline
+\textbf{Stage} & \textbf{ABC (KG)} & \textbf{Open Targets} & \textbf{All} \\
+\hline
+Proposed and evaluated       & 92 & 31 & 123 \\
+Rejected at Stage 1 gate     & 64 & 13 &  77 \\
+Rejected downstream (safety) & 15 &  0 &  15 \\
+\hline
+Survived                     & 13 & 18 &  31 \\
+\quad \textsc{tier-1}        &  3 &  4 &   7 \\
+\quad \textsc{tier-2}        & 10 & 14 &  24 \\
+\hline
+Survival rate                & 14.1\% & 58.1\% & 25.2\% \\
+\hline
+\multicolumn{4}{|l|}{\footnotesize Fisher exact, KG vs.\ curated survival: $p = 4.4 \times 10^{-6}$} \\
+\hline
+\end{tabular}
+\end{center}
+\end{table}
+
+The difference in survival between generators is large and highly significant
+(Fisher's exact test, two-sided $p = 4.4 \times 10^{-6}$). The direction is
+expected --- a curated association has already passed human review --- but the
+magnitude is the point: \textbf{roughly six in seven graph-generated hypotheses
+fail a feasibility screen that five in nine curated ones pass}, and the failure is
+concentrated at a single stage. Sixty-four of the 79 rejected graph candidates
+were eliminated because the bridging genes that produced them had \emph{zero}
+intersection with the disease's independently obtained gene set.
+
+\subsection{Model score does not predict survival}
+
+The DRKG embedding score was available for 43 of the 123 candidates (the
+remainder exited before the model layer or could not be resolved). Its
+association with survival is weak and not significant: $r_{pb} = 0.130$,
+$n = 43$, $t(41) = 0.84$, $p \approx 0.40$. Mean score among survivors was
+$0.328$ against $0.288$ among rejects --- a separation of $0.04$ on a scale whose
+within-group spread is an order of magnitude larger.
+
+Equally telling is what happens \emph{after} the screen. Among survivors, final
+composite scores are indistinguishable between generators: $0.490 \pm 0.042$ for
+graph-generated candidates and $0.497 \pm 0.094$ for curated ones.
+Graph-generated hypotheses are far more likely to be eliminated, but the ones
+that survive are not worse.
+
+Taken together these two observations answer the question posed in the
+introduction: \emph{few, and no}. Feasibility screening removes most of what a
+knowledge graph proposes, and the score that proposed it carries almost no
+information about which candidates will survive. Ranking quality and
+developability behave as largely independent axes, which is a direct argument
+against reading a link-prediction leaderboard as a repurposing pipeline.
+
+\subsection{Case studies}
+
+\textbf{Sildenafil to peripheral arterial disease} was proposed by the ABC
+traversal and \emph{not} by Open Targets, then independently cleared every
+screening stage to reach \textsc{tier-1}. It is mechanistically coherent:
+sildenafil is a vasodilator and peripheral arterial disease is a vascular
+occlusive condition. This is the intended behaviour of the whole design --- an
+open-ended generator proposing what a curated source does not, and an independent
+screen confirming it.
+
+\textbf{Metformin to ovarian neoplasms} exercises a different path. The traversal
+supplied 45 bridging genes ($q = 1.0 \times 10^{-15}$, fold enrichment $f = 4.2$
+by \eqref{eq:fold}, over 371 tests), five of which (\textit{ESR1}, \textit{AR}, \textit{AKT1},
+\textit{ERBB2}, \textit{STK11}) intersect the disease gene set. The candidate
+cleared Stage 1 with a graded overlap of $0.068$ and cleared the patent gate, and
+was then \emph{rejected} at Stage 4 with a safety score of $0.30$ and a critical
+population-risk flag. A pure link-prediction system would have reported this
+candidate; the screen did not.
+
+\textbf{Metformin to osteosarcoma} is the negative control that makes Stage 1
+non-trivial. Thirty-two bridging genes were supplied and the intersection with
+the disease gene set was empty. The gate is not permissive by construction.
+
+\subsection{Two defects the runs exposed}
+\label{sec:audit}
+
+Both defects below are of a class that is easy to ship and hard to detect, and we
+report them because the fixes are the reusable part.
+
+\textbf{A saturating overlap metric.} The original Stage 1 score summed the
+association strengths of intersecting genes and divided by a \emph{single gene's}
+maximum score --- a numerator that grows with each hit over a fixed denominator.
+Documented as a Jaccard index, it was in fact effectively binary, saturating at
+$1.0$ after the first hit. The tiered thresholds it fed ($0.05/0.08/0.12/0.15$)
+were consequently inert: every threshold in $(0,1)$ produced identical decisions.
+Replacing it with \eqref{eq:overlap} yields the separation shown in
+Table~\ref{tab:metric}. Because the corrected score is uncalibrated --- nothing
+yet establishes what value distinguishes a strong mechanistic hypothesis from a
+weak one --- the gate was deliberately restated as a presence test on
+$|T_d \cap T_c|$ rather than re-thresholded on a new scale. Tier outcomes were
+verified unchanged across the affected runs.
+
+\begin{table}[t]
+\caption{Effect of the overlap metric correction}
+\label{tab:metric}
+\begin{center}
+\begin{tabular}{|l|c|r|r|}
+\hline
+\textbf{Case} & \textbf{shared/targets} & \textbf{legacy} & \textbf{corrected} \\
+\hline
+Broad target profile, 1 hit  & 1/47 & 1.000 & \textbf{0.013} \\
+Broad target profile, 6 hits & 6/47 & 1.000 & \textbf{0.089} \\
+Selective drug, all hit      & 2/2  & 1.000 & \textbf{0.925} \\
+No intersection              & 0/34 & 0.000 & 0.000 \\
+\hline
+\end{tabular}
+\end{center}
+\end{table}
+
+\textbf{A meta-learner trained on label-conditioned synthetic features.} A
+gradient-boosted combiner \cite{xgboost} over the five agent scores had been
+fitted on a table whose feature values were drawn from label-conditioned uniform
+ranges by the generator script --- positives sampled from one interval, negatives
+from another. The drug--disease pairs were real, but the features were generated
+\emph{from the label}, so the model learned to invert a distribution the script
+had invented. Real agent features are structurally unlike it: the patent feature
+is categorical and the clinical feature clusters near zero. The combiner carried
+$28\%$ of every reported composite, visible in run logs as a uniform downward
+drag. It is now quarantined behind an explicit trust flag: computed and reported,
+but excluded from \eqref{eq:composite}.
+
+Retraining was \emph{dropped rather than deferred}, and the reason generalises:
+the only labels available would be the evaluation benchmark itself, and training
+on it destroys it as an evaluation set. Shipping no learned combiner and saying so
+is strictly better than shipping one whose training set overlaps its test set.
+
+\subsection{Why our own benchmark numbers are not citable}
+
+Table~\ref{tab:bench} reports internal link-prediction metrics against published
+baselines, and it is included as a cautionary result rather than a favourable
+one. The DRKG embeddings were trained on the same \textit{treats} edges used here
+as test data. The resulting Hits@1 of $0.805$ against a published baseline of
+$0.207$ for the same model does not indicate a fourfold improvement; it indicates
+recall of memorised triples. Protocol B's AUROC of $0.9995$ is the same defect
+against an easier contrast --- training edges as positives, random pairs as
+negatives.
+
+\begin{table}[t]
+\caption{Internal closed-world metrics and published baselines. \textbf{The first
+two rows measure memorisation and must not be compared to the rest.}}
+\label{tab:bench}
+\begin{center}
+\begin{tabular}{|l|c|c|c|}
+\hline
+\textbf{Protocol / system} & \textbf{Hits@1} & \textbf{MRR} & \textbf{AUROC} \\
+\hline
+Ours, A (closed-world, $n{=}755$)  & 0.805 & 0.881 & --- \\
+Ours, B (closed-world, $n{=}1510$) & ---   & ---   & 0.9995 \\
+\hline
+DRKG TransE$_{l2}$, held-out \cite{drkg} & 0.207 & 0.224 & --- \\
+PREDICT \cite{predict}                   & ---   & ---   & 0.900 \\
+TxGNN \cite{txgnn}                       & ---   & ---   & 0.929 \\
+\hline
+\end{tabular}
+\end{center}
+\end{table}
+
+These figures are marked non-citable in the released artefacts, with a
+machine-readable warning attached to each protocol. The experiment that would make
+them meaningful is a prospective time split: train on edges known before a cutoff
+and test on drug--disease pairs established after. GNBR's corpus vintage supplies
+a natural boundary. Until that is run, no discovery claim in this paper is
+supported by ranking metrics --- which is exactly why the contribution is framed
+as attrition analysis rather than predictive performance.
+
+\subsection{Runtime}
+
+Table~\ref{tab:runtime} reports wall-clock cost. The variance is dominated by
+cache state, not by candidate count: metformin evaluated 22 candidates in
+$154.5$\,s entirely from cache with zero network calls, while aspirin's 35
+candidates against a cold cache took $2568$\,s. Amortised agent construction
+(390--604\,s once per batch) is the fixed cost that motivates the batch design.
+
+\begin{table}[t]
+\caption{Wall-clock cost per drug}
+\label{tab:runtime}
+\begin{center}
+\begin{tabular}{|l|r|r|l|}
+\hline
+\textbf{Drug} & \textbf{Cand.} & \textbf{Time (s)} & \textbf{Cache state} \\
+\hline
+Aspirin     & 35 & 2568.0 & cold \\
+Thalidomide & 23 & 1134.1 & cold \\
+Metformin   & 22 &  154.5 & warm (0 network calls) \\
+Minoxidil   & 12 &   59.1 & warm \\
+Sildenafil  & 31 &   27.3 & warm \\
+\hline
+\multicolumn{4}{|l|}{\footnotesize Agent construction, amortised per batch: 390--604\,s} \\
+\hline
+\end{tabular}
+\end{center}
+\end{table}
+
+\section{Discussion}
+
+\subsection{The screen is not uniformly informative}
+One stage dominates attrition and one stage never fired. Stage 1 accounts for 77
+of the 92 rejections; Stage 2 recorded \textsc{unknown} for every candidate that
+reached it, because no patent API credential was available for these runs. The
+freedom-to-operate screen is therefore \emph{implemented and inert} in this
+evaluation, and its tri-state design is what allows us to say so instead of
+silently reporting 46 clear patent landscapes. Any claim about the contribution of
+patent screening to attrition awaits a run with a live credential.
+
+\subsection{Tiers and scores answer different questions}
+A \textsc{tier-1} candidate can carry a modest composite, because the tier is a
+conjunction of rules over evidence \emph{presence} while the score is a weighted
+mean over evidence \emph{strength}. The two are reported side by side rather than
+reconciled. We regard this as an open design question: a single number would be
+more convenient and less honest.
+
+\subsection{Implications for evaluation practice}
+If link-prediction score is uninformative about feasibility --- as it is in this
+sample --- then leaderboard position is a poor proxy for repurposing utility, and
+systems should additionally be evaluated on post-screen yield. That evaluation is
+cheap to add: our screen is fully automated and reuses only public data sources.
+
+\section{Threats to Validity}
+
+\textbf{Sample size.} Five drugs and 123 candidates. Every distributional
+statement here should be treated as a pilot. The harness supports full-coverage
+batch runs; none has yet been executed at scale, and the reported survival rates
+may not generalise.
+
+\textbf{Selection at the top of the list.} Candidates are evaluated in generator
+rank order under a per-drug cap, so survival rates are conditioned on high-ranked
+candidates and are, if anything, optimistic.
+
+\textbf{Vocabulary mismatch.} EFO versus MeSH labelling makes corroboration
+between generators unmeasurable and inflates the apparent independence of the two
+candidate lists.
+
+\textbf{Non-determinism.} Stages 3 and 4 consult live APIs and a language model
+for entity extraction. We observed the metformin--ovarian candidate reach
+\textsc{tier-1} in one run and be safety-rejected in a later one. Run-to-run
+variance in the screen is real and unquantified; a repeated-measures design is
+needed.
+
+\textbf{Ground-truth absence.} Survival is not correctness. We measure whether a
+candidate passes an automated feasibility screen, not whether it would succeed
+clinically. Establishing the latter requires the prospective time split described
+above, and ultimately a hard-negative benchmark of drug--disease pairs that failed
+in Phase II or III for efficacy.
+
+\section{Conclusion}
+
+We built a repurposing pipeline whose second half is the part the literature
+usually omits: an automated translational feasibility screen covering mechanistic
+plausibility, patent freedom to operate, safety, clinical evidence and literature.
+Applied to 123 machine-generated candidates across five approved drugs, the screen
+removes three quarters of them, removes graph-generated candidates four times more
+often than curated ones, and --- the result we did not expect --- does so in a way
+that the generating model's own score fails to predict.
+
+The immediate next steps are the ones that convert this pilot into evidence: a
+prospective time-split evaluation to replace the closed-world benchmark, an
+EFO--MeSH crosswalk so that agreement between generators becomes measurable, a
+full-coverage batch run, and a patent credential so that Stage 2 can actually
+fire. We release the screen itself as the reusable artefact: any link-prediction
+system can be evaluated on post-screen yield rather than on rank alone.
+
+\section*{Acknowledgment}
+
+The authors thank the maintainers of DRKG, Open Targets, ChEMBL, PubMed, Europe
+PMC, ClinicalTrials.gov, DailyMed and PharmGKB for open access to the resources on
+which this work depends.
+
+\begin{thebibliography}{00}
+
+\bibitem{pushpakom} S. Pushpakom \textit{et al.}, ``Drug repurposing: progress, challenges and recommendations,'' \textit{Nature Reviews Drug Discovery}, vol. 18, no. 1, pp. 41--58, 2019.
+
+\bibitem{nosengo} N. Nosengo, ``Can you teach old drugs new tricks?,'' \textit{Nature}, vol. 534, no. 7607, pp. 314--316, 2016.
+
+\bibitem{transe} A. Bordes, N. Usunier, A. Garcia-Duran, J. Weston, and O. Yakhnenko, ``Translating embeddings for modeling multi-relational data,'' in \textit{Advances in Neural Information Processing Systems}, 2013, pp. 2787--2795.
+
+\bibitem{rotate} Z. Sun, Z. Deng, J. Nie, and J. Tang, ``RotatE: Knowledge graph embedding by relational rotation in complex space,'' in \textit{Proc. Int. Conf. Learning Representations (ICLR)}, 2019.
+
+\bibitem{hetionet} D. S. Himmelstein \textit{et al.}, ``Systematic integration of biomedical knowledge prioritizes drugs for repurposing,'' \textit{eLife}, vol. 6, e26726, 2017.
+
+\bibitem{drkg} V. N. Ioannidis \textit{et al.}, ``DRKG --- Drug repurposing knowledge graph for Covid-19,'' 2020. [Online]. Available: \url{https://github.com/gnn4dr/DRKG}
+
+\bibitem{txgnn} K. Huang \textit{et al.}, ``A foundation model for clinician-centered drug repurposing,'' \textit{Nature Medicine}, vol. 30, pp. 3601--3613, 2024.
+
+\bibitem{hgtdr} A. Gharizadeh, K. Abbasi, S. Ghareyazi, M. R. K. Mofrad, and H. R. Rabiee, ``HGTDR: Advancing drug repurposing with heterogeneous graph transformers,'' \textit{Bioinformatics}, vol. 40, no. 7, btae349, 2024.
+
+\bibitem{swanson} D. R. Swanson, ``Fish oil, Raynaud's syndrome, and undiscovered public knowledge,'' \textit{Perspectives in Biology and Medicine}, vol. 30, no. 1, pp. 7--18, 1986.
+
+\bibitem{gnbr} B. Percha and R. B. Altman, ``A global network of biomedical relationships derived from text,'' \textit{Bioinformatics}, vol. 34, no. 15, pp. 2614--2624, 2018.
+
+\bibitem{react} S. Yao \textit{et al.}, ``ReAct: Synergizing reasoning and acting in language models,'' in \textit{Proc. Int. Conf. Learning Representations (ICLR)}, 2023.
+
+\bibitem{autogen} Q. Wu \textit{et al.}, ``AutoGen: Enabling next-gen LLM applications via multi-agent conversation,'' \textit{arXiv preprint arXiv:2308.08155}, 2023.
+
+\bibitem{breckenridge} A. Breckenridge and R. Jacob, ``Overcoming the legal and regulatory barriers to drug repurposing,'' \textit{Nature Reviews Drug Discovery}, vol. 18, no. 1, pp. 1--2, 2019.
+
+\bibitem{string} D. Szklarczyk \textit{et al.}, ``The STRING database in 2021: customizable protein-protein networks, and functional characterization of user-uploaded gene/measurement sets,'' \textit{Nucleic Acids Research}, vol. 49, no. D1, pp. D605--D612, 2021.
+
+\bibitem{drugbank} D. S. Wishart \textit{et al.}, ``DrugBank 5.0: a major update to the DrugBank database for 2018,'' \textit{Nucleic Acids Research}, vol. 46, no. D1, pp. D1074--D1082, 2018.
+
+\bibitem{intact} S. Orchard \textit{et al.}, ``The MIntAct project --- IntAct as a common curation platform for 11 molecular interaction databases,'' \textit{Nucleic Acids Research}, vol. 42, no. D1, pp. D358--D363, 2014.
+
+\bibitem{dgidb} S. L. Freshour \textit{et al.}, ``Integration of the Drug-Gene Interaction Database (DGIdb 4.0) with open crowdsource efforts,'' \textit{Nucleic Acids Research}, vol. 49, no. D1, pp. D1144--D1151, 2021.
+
+\bibitem{opentargets} D. Ochoa \textit{et al.}, ``The next-generation Open Targets Platform: reimagined, redesigned, rebuilt,'' \textit{Nucleic Acids Research}, vol. 51, no. D1, pp. D1353--D1359, 2023.
+
+\bibitem{chembl} B. Zdrazil \textit{et al.}, ``The ChEMBL Database in 2023: a drug discovery platform spanning multiple bioactivity data types and time periods,'' \textit{Nucleic Acids Research}, vol. 52, no. D1, pp. D1180--D1192, 2024.
+
+\bibitem{bh} Y. Benjamini and Y. Hochberg, ``Controlling the false discovery rate: a practical and powerful approach to multiple testing,'' \textit{Journal of the Royal Statistical Society: Series B}, vol. 57, no. 1, pp. 289--300, 1995.
+
+\bibitem{pharmgkb} M. Whirl-Carrillo \textit{et al.}, ``An evidence-based framework for evaluating pharmacogenomics knowledge for personalized medicine,'' \textit{Clinical Pharmacology and Therapeutics}, vol. 110, no. 3, pp. 563--572, 2021.
+
+\bibitem{predict} A. Gottlieb, G. Y. Stein, E. Ruppin, and R. Sharan, ``PREDICT: a method for inferring novel drug indications with application to personalized medicine,'' \textit{Molecular Systems Biology}, vol. 7, no. 1, 496, 2011.
+
+\bibitem{xgboost} T. Chen and C. Guestrin, ``XGBoost: A scalable tree boosting system,'' in \textit{Proc. 22nd ACM SIGKDD Int. Conf. Knowledge Discovery and Data Mining}, 2016, pp. 785--794.
+
+\end{thebibliography}
+
+\end{document}
