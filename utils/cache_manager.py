@@ -13,6 +13,7 @@ Cache TTL: 30 days (configurable)
 
 import json
 import hashlib
+import os
 from pathlib import Path
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any
@@ -20,20 +21,37 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# Anchor the cache to the repo root, not the cwd. A runner launched from
+# scripts/ used to create a second, empty cache tree at scripts/cache_data
+# and silently re-fetch everything.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def resolve_cache_dir() -> Path:
+    """Cache location, resolved fresh on every call.
+
+    Read at call time rather than at import so that DRUG_CACHE_DIR set after
+    this module is imported still takes effect -- which is exactly what the
+    test suite does (conftest.py sets it from an autouse fixture, long after
+    collection has imported everything).
+    """
+    override = os.getenv("DRUG_CACHE_DIR")
+    return Path(override) if override else REPO_ROOT / "cache_data"
+
 
 class DrugRepurposingCache:
     """File-based cache with TTL support"""
-    
-    def __init__(self, cache_dir: str = "cache_data", ttl_days: int = 30):
+
+    def __init__(self, cache_dir: Optional[str] = None, ttl_days: int = 30):
         """
         Initialize cache manager
-        
+
         Args:
-            cache_dir: Directory to store cache files
+            cache_dir: Directory to store cache files (defaults to resolve_cache_dir())
             ttl_days: Time-to-live for cached data in days
         """
-        self.cache_dir = Path(cache_dir)
-        self.cache_dir.mkdir(exist_ok=True)
+        self.cache_dir = Path(cache_dir) if cache_dir else resolve_cache_dir()
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.ttl_days = ttl_days
         
         # Create subdirectories for different sources
@@ -152,8 +170,18 @@ class DrugRepurposingCache:
         return stats
 
 
-# Global cache instance
-_cache = DrugRepurposingCache()
+# Global cache instance, built lazily and rebuilt if the resolved directory
+# changes. Constructing it at import time would freeze the location before
+# DRUG_CACHE_DIR could be set, and would also mkdir on import.
+_cache: Optional[DrugRepurposingCache] = None
+
+
+def _get_cache() -> DrugRepurposingCache:
+    global _cache
+    wanted = resolve_cache_dir()
+    if _cache is None or _cache.cache_dir != wanted:
+        _cache = DrugRepurposingCache(str(wanted))
+    return _cache
 
 
 def get_cached(source: str, identifier: str) -> Optional[Dict]:
@@ -165,7 +193,7 @@ def get_cached(source: str, identifier: str) -> Optional[Dict]:
         if cached_profile:
             return DrugProfile(**cached_profile)
     """
-    return _cache.get(source, identifier)
+    return _get_cache().get(source, identifier)
 
 
 def set_cached(source: str, identifier: str, data: Dict):
@@ -175,14 +203,14 @@ def set_cached(source: str, identifier: str, data: Dict):
     Usage:
         set_cached("chembl", "sildenafil", asdict(drug_profile))
     """
-    _cache.set(source, identifier, data)
+    _get_cache().set(source, identifier, data)
 
 
 def clear_cache(source: Optional[str] = None):
     """Clear cache (convenience function)"""
-    _cache.clear(source)
+    _get_cache().clear(source)
 
 
 def get_cache_stats() -> Dict[str, int]:
     """Get cache statistics (convenience function)"""
-    return _cache.get_stats()
+    return _get_cache().get_stats()

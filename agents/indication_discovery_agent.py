@@ -12,6 +12,9 @@ Returns top 5 ranked disease candidates for repurposing evaluation.
 import os
 import logging
 import requests
+
+# All outbound HTTP goes through utils.http_client for caching + rate limiting.
+from utils.http_client import post as http_post
 from typing import Dict, List, Any, Optional
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, UTC
@@ -37,6 +40,9 @@ class DiseaseCandidate:
     """A ranked disease candidate for repurposing"""
     disease_name: str
     disease_id: str  # EFO or similar ID
+    # Display-only, and NOT comparable across sources: for Open Targets it is a
+    # curated association score, for kg_abc a squashed q-value. Never sort on it —
+    # use sort_key(), which ranks on the underlying statistics.
     mechanistic_score: float  # 0.0-1.0, higher is better
     linking_targets: List[str]  # Target names that link drug to disease
     target_scores: Dict[str, float]  # target_name -> Open Targets score
@@ -44,7 +50,36 @@ class DiseaseCandidate:
     confidence: str = "MEDIUM"  # HIGH/MEDIUM/LOW
     evidence_count: int = 0
     rank: int = 0
-    
+    # Which generator produced this candidate: "opentargets" (curated target-disease
+    # associations) or "kg_abc" (drug→gene→disease traversal over DRKG). Candidates
+    # found by both are the strongest signal; kg_abc-only ones are the novel tail.
+    source: str = "opentargets"
+    discovery_evidence: Optional[Dict[str, Any]] = None
+    # Enrichment statistics, populated for kg_abc candidates. Carried separately
+    # from mechanistic_score because collapsing them into one float loses the
+    # information needed to rank and to report a false-discovery rate.
+    q_value: Optional[float] = None
+    p_value: Optional[float] = None
+    fold_enrichment: Optional[float] = None
+    n_bridging_genes: Optional[int] = None
+    specificity: Optional[float] = None
+    n_tests: Optional[int] = None
+
+    def sort_key(self) -> tuple:
+        """
+        Total order for ranking within a single source.
+
+        Ranks on the statistics rather than the squashed display score, which
+        ties on every candidate strong enough to saturate it. The trailing name
+        guarantees determinism when the evidence is genuinely identical.
+        """
+        if self.q_value is not None:
+            return (0, self.q_value, self.p_value if self.p_value is not None else 1.0,
+                    -(self.fold_enrichment or 0.0), -(self.n_bridging_genes or 0),
+                    -(self.specificity or 0.0), self.disease_name)
+        # Open Targets candidates have no q-value; rank on their own score.
+        return (1, -self.mechanistic_score, 0.0, 0.0, 0, 0.0, self.disease_name)
+
     def to_dict(self) -> Dict:
         return asdict(self)
 
@@ -287,7 +322,7 @@ class IndicationDiscoveryAgent:
                 "size": self.discovery_fetch_size
             }
             
-            response = requests.post(
+            response = http_post("open_targets",
                 self.opentargets_url,
                 json={'query': query, 'variables': variables},
                 timeout=self.timeout
@@ -363,7 +398,7 @@ class IndicationDiscoveryAgent:
             
             variables = {"queryString": target_name}
             
-            response = requests.post(
+            response = http_post("open_targets",
                 self.opentargets_url,
                 json={'query': query, 'variables': variables},
                 timeout=self.timeout
@@ -409,7 +444,7 @@ class IndicationDiscoveryAgent:
         }
         """
         try:
-            response = requests.post(
+            response = http_post("open_targets",
                 self.opentargets_url,
                 json={"query": query, "variables": {"efoId": disease_id}},
                 timeout=self.timeout,

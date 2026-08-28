@@ -231,6 +231,15 @@ def run_kg_link_prediction(
     return {
         "eval_protocol":  "within-DOID-namespace (Hetionet CtD, closed-world recall)",
         "closed_world":   True,
+        "citable":        False,
+        "citation_warning": (
+            "NOT EVIDENCE OF DISCOVERY PERFORMANCE. The embeddings were trained on "
+            "the same Hetionet::CtD edges used here as the test set, so this measures "
+            "recall of memorised triples. It is not comparable to the published DRKG "
+            "numbers, which use a held-out split. A time-split evaluation (train on "
+            "edges before a cutoff, test on pairs established after) is required "
+            "before any figure here can be quoted. See REPORT.md §6.1."
+        ),
         "n_evaluated":    len(ranks),
         "n_oov":          oov,
         "n_candidates":   n_cands,
@@ -243,7 +252,7 @@ def run_kg_link_prediction(
 
 
 # ---------------------------------------------------------------------------
-# Protocol B: Classification with pure DRKG scores (honest)
+# Protocol B: Classification with pure DRKG scores
 # ---------------------------------------------------------------------------
 
 def run_classification_eval(drkg, n_samples: int = 755, seed: int = 42) -> Dict:
@@ -252,6 +261,13 @@ def run_classification_eval(drkg, n_samples: int = 755, seed: int = 42) -> Dict:
     Positive = Hetionet::CtD triples (all 755 — independent of GNBR/DrugBank).
     Negative = random compound-disease pairs not in ANY positive relation.
     Scoring: max over all three treatment relations.
+
+    IMPORTANT — CLOSED-WORLD, LIKE PROTOCOL A:
+      The positives are DRKG triples the embeddings were trained on, so a near-1.0
+      AUROC measures memorisation, not predictive skill. Random negatives make it
+      easier still: they are mostly implausible pairs any embedding separates.
+      These numbers are NOT comparable to PREDICT or TxGNN, which report held-out
+      splits, and must not be cited as evidence of discovery performance.
     """
     try:
         from sklearn.metrics import roc_auc_score, average_precision_score
@@ -312,6 +328,14 @@ def run_classification_eval(drkg, n_samples: int = 755, seed: int = 42) -> Dict:
 
     return {
         "eval_protocol": "cross-source (Hetionet CtD as positives, random negatives)",
+        "closed_world": True,
+        "citable":      False,
+        "citation_warning": (
+            "NOT EVIDENCE OF DISCOVERY PERFORMANCE. Positives are training edges and "
+            "negatives are random pairs, so this measures memorisation against an "
+            "easy contrast. Not comparable to the PREDICT / TxGNN AUROCs listed "
+            "alongside it, which use held-out splits. See REPORT.md §6.1."
+        ),
         "n_pairs":  len(y_true),
         "auroc":    round(float(roc_auc_score(y_true, y_score)),  4),
         "auprc":    round(float(average_precision_score(y_true, y_score)), 4),
@@ -345,8 +369,10 @@ def print_kg_results(results: Dict, label: str = "DRKG TransE_l2 (ours)") -> Non
               f"(n={results.get('n_evaluated',0)}, "
               f"{results.get('n_candidates',0)}-way ranking)")
     print(f"  {'-'*60}")
-    print(f"  Note: our eval uses {results.get('n_candidates',0)}-way ranking "
-          f"vs paper's full entity ranking — scores are comparable.")
+    print(f"  NOT COMPARABLE to the published row above. Ours ranks "
+          f"{results.get('n_candidates',0)} candidates (paper: all entities) AND "
+          f"tests on training edges.")
+    print(f"  Treat as a wiring sanity-check only — see REPORT.md §6.1.")
 
 
 def print_classification_results(results: Dict) -> None:
@@ -366,6 +392,8 @@ def print_classification_results(results: Dict) -> None:
               f"{results.get('auprc',0):.4f}  "
               f"(n={results.get('n_pairs',0)} pairs, raw TransE scores)")
     print(f"  {'-'*45}")
+    print(f"  NOT COMPARABLE to the published rows: ours scores training edges")
+    print(f"  against random negatives. See REPORT.md §6.1.")
 
 
 # ---------------------------------------------------------------------------
@@ -461,7 +489,13 @@ def main():
         auroc = cls_results.get("auroc", 0)
         auprc = cls_results.get("auprc", 0)
         print(f"  Protocol B (AUROC/AUPRC, closed-world): {auroc:.4f} / {auprc:.4f}")
-        print(f"    Comparable to PREDICT {0.832} / TxGNN {0.892} ONLY if using held-out data.")
+        print(f"    Also closed-world. Do NOT compare against PREDICT (0.900) or")
+        print(f"    TxGNN (0.929) — those are held-out splits, this is not.")
+    print()
+    print("  NEITHER PROTOCOL'S NUMBERS MAY BE CITED as evidence of discovery")
+    print("  performance. The missing experiment is a time-split: train on edges")
+    print("  known before a cutoff, test on drug-disease pairs established after.")
+    print("  GNBR's ~2017 corpus vintage supplies a natural boundary.")
     print()
     print("  For production use:")
     print("    The DRKG score is one signal in the 5-agent ensemble.")
@@ -469,6 +503,17 @@ def main():
 
     # Save results
     out = {
+        "_WARNING": (
+            "THESE NUMBERS ARE NOT CITABLE. Both protocols are closed-world: the "
+            "DRKG TransE_l2 embeddings were trained on the same treatment edges used "
+            "here as test data, so the metrics measure recall of memorised triples, "
+            "not discovery performance. They are NOT comparable to the "
+            "published_baselines in this file, which use held-out splits. Required "
+            "before any figure here can be quoted: a time-split evaluation (train on "
+            "edges known before a cutoff, test on pairs established after; GNBR's "
+            "~2017 corpus vintage gives a natural boundary). See REPORT.md §6.1."
+        ),
+        "citable": False,
         "protocol_A_kg_link_prediction": kg_results,
         "protocol_B_classification":     cls_results,
         "published_baselines":           PUBLISHED_BASELINES,

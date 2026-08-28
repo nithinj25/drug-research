@@ -28,18 +28,46 @@ try:
 except ImportError:
     pass
 
-# LangChain imports
+# LLM access goes through utils.llm_client, which imports langchain lazily.
+from utils.llm_client import get_llm, extract_json_objects
+
+# All outbound HTTP goes through utils.http_client for caching + rate limiting.
+from utils.http_client import get as http_get
+
+# Only langchain_core.embeddings is imported at module scope, because
+# SentenceTransformerEmbeddings below subclasses Embeddings at class-definition
+# time -- the name must exist on import or this module raises at pipeline
+# Stage 3, defeating the fallback this try/except exists to provide.
+# Everything heavier is imported on first use; at module scope those imports
+# cost minutes on a network filesystem.
 try:
-    from langchain_openai import ChatOpenAI, OpenAIEmbeddings
-    from langchain_groq import ChatGroq
-    from langchain_community.vectorstores import FAISS
-    from langchain_text_splitters import RecursiveCharacterTextSplitter
-    from langchain_core.prompts import PromptTemplate
-    from langchain_core.documents import Document
-    from sentence_transformers import SentenceTransformer
-    LANGCHAIN_AVAILABLE = True
+    from langchain_core.embeddings import Embeddings
 except ImportError:
-    LANGCHAIN_AVAILABLE = False
+    Embeddings = object
+
+_LC = {}
+
+
+def _langchain_vectorstore():
+    """Import FAISS/splitter/Document/SentenceTransformer on demand.
+
+    Returns {} if unavailable, which every caller treats as "no vector store".
+    """
+    if not _LC:
+        try:
+            from langchain_community.vectorstores import FAISS
+            from langchain_core.documents import Document
+            from langchain_text_splitters import RecursiveCharacterTextSplitter
+            from sentence_transformers import SentenceTransformer
+
+            _LC.update(
+                FAISS=FAISS, Document=Document,
+                RecursiveCharacterTextSplitter=RecursiveCharacterTextSplitter,
+                SentenceTransformer=SentenceTransformer,
+            )
+        except ImportError:
+            _LC["unavailable"] = True
+    return {} if _LC.get("unavailable") else _LC
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -214,7 +242,30 @@ class PubMedConnector(LiteratureSourceConnector):
     def __init__(self):
         super().__init__("PubMed")
         self.base_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
-        self.api_key = None  # Set via environment
+        # NCBI raises the E-utilities rate limit from 3 to 10 requests/second for
+        # keyed clients. This was hardcoded to None with a "set via environment"
+        # comment and never read, so the key in .env was silently unused and every
+        # run sat on the anonymous tier. `tool` and `email` are requested by NCBI
+        # so they can contact you before blocking, rather than after.
+        self.api_key = os.getenv("NCBI_API_KEY") or None
+        self.email = os.getenv("NCBI_EMAIL") or None
+        self.tool = "drug-repurposing-pipeline"
+        if not self.api_key:
+            logger.info("No NCBI_API_KEY set — PubMed limited to 3 req/s")
+
+    @property
+    def _api(self) -> str:
+        """Which limiter applies: a key raises NCBI from 3 to 10 req/s."""
+        return "pubmed_with_key" if self.api_key else "pubmed"
+
+    def _entrez_params(self, **params) -> Dict:
+        """Attach NCBI identification and key to an E-utilities request."""
+        params["tool"] = self.tool
+        if self.api_key:
+            params["api_key"] = self.api_key
+        if self.email:
+            params["email"] = self.email
+        return params
     
     def search(self, query: str, drug_name: str, limit: int = 10) -> List[Dict]:
         """Search PubMed"""
@@ -222,17 +273,15 @@ class PubMedConnector(LiteratureSourceConnector):
 
         try:
             term = query or f"{drug_name} {self.indication}".strip()
-            search_params = {
-                "db": "pubmed",
-                "term": term,
-                "retmode": "json",
-                "retmax": max(1, min(limit, 100)),
-                "sort": "relevance",
-            }
-            if self.api_key:
-                search_params["api_key"] = self.api_key
+            search_params = self._entrez_params(
+                db="pubmed",
+                term=term,
+                retmode="json",
+                retmax=max(1, min(limit, 100)),
+                sort="relevance",
+            )
 
-            esearch_resp = requests.get(f"{self.base_url}/esearch.fcgi", params=search_params, timeout=20)
+            esearch_resp = http_get(self._api, f"{self.base_url}/esearch.fcgi", params=search_params, timeout=20)
             esearch_resp.raise_for_status()
             esearch_data = esearch_resp.json()
             pmids = esearch_data.get("esearchresult", {}).get("idlist", [])
@@ -240,15 +289,13 @@ class PubMedConnector(LiteratureSourceConnector):
             if not pmids:
                 return []
 
-            fetch_params = {
-                "db": "pubmed",
-                "id": ",".join(pmids),
-                "retmode": "xml",
-            }
-            if self.api_key:
-                fetch_params["api_key"] = self.api_key
+            fetch_params = self._entrez_params(
+                db="pubmed",
+                id=",".join(pmids),
+                retmode="xml",
+            )
 
-            efetch_resp = requests.get(f"{self.base_url}/efetch.fcgi", params=fetch_params, timeout=30)
+            efetch_resp = http_get(self._api, f"{self.base_url}/efetch.fcgi", params=fetch_params, timeout=30)
             efetch_resp.raise_for_status()
 
             root = ET.fromstring(efetch_resp.text)
@@ -304,15 +351,13 @@ class PubMedConnector(LiteratureSourceConnector):
         logger.info(f"Fetching PubMed paper {paper_id}")
 
         try:
-            params = {
-                "db": "pubmed",
-                "id": paper_id,
-                "retmode": "xml",
-            }
-            if self.api_key:
-                params["api_key"] = self.api_key
+            params = self._entrez_params(
+                db="pubmed",
+                id=paper_id,
+                retmode="xml",
+            )
 
-            response = requests.get(f"{self.base_url}/efetch.fcgi", params=params, timeout=30)
+            response = http_get(self._api, f"{self.base_url}/efetch.fcgi", params=params, timeout=30)
             response.raise_for_status()
             root = ET.fromstring(response.text)
 
@@ -350,7 +395,7 @@ class EuropePMCConnector(LiteratureSourceConnector):
             "resultType": "core",
             "format": "json",
         }
-        resp = requests.get(self.base_url, params=params, timeout=self.timeout_seconds)
+        resp = http_get("europepmc", self.base_url, params=params, timeout=self.timeout_seconds)
         resp.raise_for_status()
         return resp.json()
     
@@ -586,30 +631,9 @@ class NERRelationExtractor:
             "pi3k": ["phosphoinositide 3-kinase"],
         }
         
-        # Initialize LangChain LLM for NER
-        self.llm = None
-        self.use_llm = False
-        
-        # Try Groq first if enabled
-        if LANGCHAIN_AVAILABLE and os.getenv("USE_GROQ") and os.getenv("GROQ_API_KEY"):
-            try:
-                self.llm = ChatGroq(model="llama-3.1-8b-instant", temperature=0, groq_api_key=os.getenv("GROQ_API_KEY"))
-                self.use_llm = True
-                logger.info("NERRelationExtractor: Using Groq (llama-3.1-8b-instant) for NER")
-            except Exception as e:
-                logger.warning(f"NERRelationExtractor: Failed to initialize Groq: {e}")
-        
-        # Fallback to OpenAI if Groq not available
-        if not self.use_llm and LANGCHAIN_AVAILABLE:
-            api_key = os.getenv("OPENAI_API_KEY")
-            if api_key:
-                try:
-                    self.llm = ChatOpenAI(model="gpt-4o-mini", temperature=0, api_key=api_key)
-                    self.use_llm = True
-                    logger.info("NERRelationExtractor: Using ChatOpenAI for NER")
-                except Exception as e:
-                    logger.warning(f"NERRelationExtractor: Failed to initialize ChatOpenAI: {e}")
-        
+        self.llm = get_llm("literature_ner")
+        self.use_llm = self.llm is not None
+
         if not self.use_llm:
             logger.warning("NERRelationExtractor: No LLM API key, using lexicon fallback")
     
@@ -663,41 +687,40 @@ Return ONLY valid JSON, no additional text."""
         
         response = self.llm.invoke(prompt)
         content = response.content.strip()
-        
-        # Parse JSON response
-        try:
-            if content.startswith("```json"):
-                content = content.split("```json")[1].split("```")[0].strip()
-            elif content.startswith("```"):
-                content = content.split("```")[1].split("```")[0].strip()
-            
-            entities_data = json.loads(content)
-            entities = []
-            
-            for ent_data in entities_data:
-                entity_type_map = {
-                    "drug": EntityType.DRUG,
-                    "protein": EntityType.PROTEIN,
-                    "gene": EntityType.GENE,
-                    "pathway": EntityType.PATHWAY,
-                    "disease": EntityType.DISEASE,
-                }
-                ent_type = entity_type_map.get(ent_data.get("type", "drug").lower(), EntityType.DRUG)
-                
-                entities.append(Entity(
-                    entity_id=str(uuid.uuid4()),
-                    text=ent_data.get("text", ""),
-                    entity_type=ent_type,
-                    normalized_name=ent_data.get("text", "").lower(),
-                    confidence=0.85,
-                ))
-            
-            logger.info(f"LLM extracted {len(entities)} entities")
-            return entities
-        
-        except json.JSONDecodeError as e:
-            logger.warning(f"Failed to parse LLM entity response: {e}")
-            return []
+
+        # Parse JSON response. Raised rather than returning []: the caller
+        # falls back to the lexicon on exception, and a reply truncated at the
+        # output-token limit must not read as "this abstract names no
+        # entities". Six of these fired in run 20260816-drugs5-evalall.
+        entities_data = extract_json_objects(content)
+        if entities_data is None:
+            raise ValueError("unparseable LLM entity response")
+
+        entities = []
+
+        entity_type_map = {
+            "drug": EntityType.DRUG,
+            "protein": EntityType.PROTEIN,
+            "gene": EntityType.GENE,
+            "pathway": EntityType.PATHWAY,
+            "disease": EntityType.DISEASE,
+        }
+
+        for ent_data in entities_data:
+            # `or "drug"` covers an explicit JSON null, which the prompt invites
+            # ("if a field is unknown, use null") and which .lower() would throw on.
+            ent_type = entity_type_map.get((ent_data.get("type") or "drug").lower(), EntityType.DRUG)
+
+            entities.append(Entity(
+                entity_id=str(uuid.uuid4()),
+                text=ent_data.get("text", ""),
+                entity_type=ent_type,
+                normalized_name=ent_data.get("text", "").lower(),
+                confidence=0.85,
+            ))
+
+        logger.info(f"LLM extracted {len(entities)} entities")
+        return entities
     
     def _lexicon_extract(self, record: LiteratureRecord, drug_name: str, indication: str):
         """Lexicon-based entity extraction fallback"""
@@ -833,7 +856,7 @@ class EmbeddingGenerator:
     def __init__(self):
         # Use biomedical-optimized model
         try:
-            self.model = SentenceTransformer('allenai-specter')
+            self.model = _langchain_vectorstore()["SentenceTransformer"]('allenai-specter')
             self.use_model = True
             logger.info("EmbeddingGenerator: Loaded allenai-specter model")
         except Exception as e:
@@ -866,8 +889,6 @@ class EmbeddingGenerator:
 # LangChain-Compatible Embedding Wrapper
 # ============================================================================
 
-from langchain_core.embeddings import Embeddings
-
 class SentenceTransformerEmbeddings(Embeddings):
     """LangChain Embeddings interface for SentenceTransformer models"""
     
@@ -894,13 +915,16 @@ class LiteratureIndexManager:
     
     def __init__(self):
         self.relational_store: Dict[str, LiteratureRecord] = {}
-        self.vector_store: Optional[FAISS] = None
+        # No FAISS annotation here: the name is only bound lazily now, and an
+        # annotation on an attribute target is evaluated at runtime.
+        self.vector_store = None
         self.embedder = EmbeddingGenerator()
-        self.text_splitter = RecursiveCharacterTextSplitter(
+        lc = _langchain_vectorstore()
+        self.text_splitter = lc["RecursiveCharacterTextSplitter"](
             chunk_size=500,
             chunk_overlap=50,
             length_function=len,
-        )
+        ) if lc else None
         logger.info("LiteratureIndexManager: Initialized with FAISS support")
     
     def store_paper(self, paper: LiteratureRecord):
@@ -908,9 +932,10 @@ class LiteratureIndexManager:
         self.relational_store[paper.record_id] = paper
         
         # Add to vector store if embedding exists
-        if paper.embedding and paper.metadata.abstract:
+        lc = _langchain_vectorstore()
+        if lc and paper.embedding and paper.metadata.abstract:
             try:
-                doc = Document(
+                doc = lc["Document"](
                     page_content=paper.metadata.abstract,
                     metadata={
                         'record_id': paper.record_id,
@@ -924,7 +949,7 @@ class LiteratureIndexManager:
                     # Initialize FAISS with first document using wrapped embedder
                     if self.embedder.use_model:
                         embedding_wrapper = SentenceTransformerEmbeddings(self.embedder.model)
-                        self.vector_store = FAISS.from_documents(
+                        self.vector_store = lc["FAISS"].from_documents(
                             [doc],
                             embedding=embedding_wrapper
                         )
@@ -994,30 +1019,9 @@ class LiteratureSummarizer:
     """Generates RAG-based evidence summaries using LangChain RetrievalQA"""
     
     def __init__(self):
-        # Initialize LangChain LLM
-        self.llm = None
-        self.use_llm = False
-        
-        # Try Groq first if enabled
-        if LANGCHAIN_AVAILABLE and os.getenv("USE_GROQ") and os.getenv("GROQ_API_KEY"):
-            try:
-                self.llm = ChatGroq(model="llama-3.1-8b-instant", temperature=0.3, groq_api_key=os.getenv("GROQ_API_KEY"))
-                self.use_llm = True
-                logger.info("LiteratureSummarizer: Using Groq (llama-3.1-8b-instant) for summaries")
-            except Exception as e:
-                logger.warning(f"LiteratureSummarizer: Failed to initialize Groq: {e}")
-        
-        # Fallback to OpenAI if Groq not available
-        if not self.use_llm and LANGCHAIN_AVAILABLE:
-            api_key = os.getenv("OPENAI_API_KEY")
-            if api_key:
-                try:
-                    self.llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.3, api_key=api_key)
-                    self.use_llm = True
-                    logger.info("LiteratureSummarizer: Using ChatOpenAI for summaries")
-                except Exception as e:
-                    logger.warning(f"LiteratureSummarizer: Failed to initialize ChatOpenAI: {e}")
-        
+        self.llm = get_llm("literature_summary")
+        self.use_llm = self.llm is not None
+
         if not self.use_llm:
             logger.warning("LiteratureSummarizer: No LLM API key, using template fallback")
     

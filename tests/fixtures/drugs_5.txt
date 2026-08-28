@@ -1,0 +1,7 @@
+# Five drugs with contrasting profiles, for smoke-testing scripts/run_batch.py.
+# Not an evaluation set — see Phase C for that.
+sildenafil        # 1 ChEMBL target; the thin-profile case
+metformin         # ChEMBL returns no targets, KB fallback; 173 DRKG bridging genes
+aspirin           # heavily studied, collides with the approved-indication table
+minoxidil         # expected to hit a safety contraindication
+thalidomide       # the textbook repurposing success

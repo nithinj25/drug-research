@@ -18,6 +18,7 @@ Usage:
 """
 
 import time
+import threading
 import requests
 from typing import Callable, Any
 from functools import wraps
@@ -28,25 +29,31 @@ logger = logging.getLogger(__name__)
 
 class RateLimiter:
     """Ensures minimum interval between API calls"""
-    
+
     def __init__(self, calls_per_second: float):
         """
         Initialize rate limiter
-        
+
         Args:
             calls_per_second: Maximum allowed requests per second
         """
         self.min_interval = 1.0 / calls_per_second
         self.last_call = 0.0
         self.calls_per_second = calls_per_second
-    
+        self._lock = threading.Lock()
+
     def wait(self):
-        """Block until minimum interval has elapsed"""
-        elapsed = time.time() - self.last_call
-        if elapsed < self.min_interval:
-            sleep_time = self.min_interval - elapsed
-            time.sleep(sleep_time)
-        self.last_call = time.time()
+        """Block until minimum interval has elapsed.
+
+        Held under a lock so concurrent callers serialise: without it two
+        threads both read the same `last_call`, both decide they may proceed,
+        and the effective rate doubles.
+        """
+        with self._lock:
+            elapsed = time.time() - self.last_call
+            if elapsed < self.min_interval:
+                time.sleep(self.min_interval - elapsed)
+            self.last_call = time.time()
 
 
 # Global rate limiters for each API
@@ -54,12 +61,16 @@ class RateLimiter:
 RATE_LIMITERS = {
     'pubmed': RateLimiter(2.5),  # Official: 3 req/sec (no key) or 10 req/sec (with key)
     'pubmed_with_key': RateLimiter(8.0),  # Buffer below 10 req/sec
+    'europepmc': RateLimiter(5.0),  # Conservative; no published limit
     'open_targets': RateLimiter(8.0),  # Official: 10 req/sec
     'clinicaltrials': RateLimiter(2.0),  # Conservative limit (no official limit)
     'chembl': RateLimiter(15.0),  # Official: 20 req/sec
     'dailymed': RateLimiter(4.0),  # Official: 5 req/sec
     'pharmgkb': RateLimiter(3.0),  # Conservative (unknown limit)
     'groq': RateLimiter(0.45),  # 30 req/min = 0.5 req/sec (with buffer)
+    'openai': RateLimiter(3.0),  # Conservative; tier-dependent
+    'patentsview': RateLimiter(0.75),  # Official: 45 req/min on the free key
+    'clue': RateLimiter(2.0),  # Conservative (unknown limit)
 }
 
 

@@ -28,8 +28,20 @@ data/drkg/
 # TxGNN weights (download via scripts/setup_txgnn.py)
 data/txgnn_weights/
 
+# Disease Ontology release, 23MB (download via
+# scripts/build_entity_maps.py --fetch-doid)
+data/doid.json
+
 # API response cache
 cache_data/
+
+# Batch output (scripts/run_batch.py). Results and feature tables are run
+# artifacts, not source; manifest.json records the commit needed to reproduce
+# them. Commit a specific run deliberately if it backs a reported number.
+runs/
+
+# Digest cache for run_context provenance (derived from data/, rebuildable)
+data/.checksums.json
 
 # OS
 .DS_Store

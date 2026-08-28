@@ -1,9 +1,12 @@
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
+from collections import Counter
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from datetime import datetime, UTC
 import uuid
 import logging
+import math
+import re
 import sys
 from pathlib import Path
 import importlib
@@ -30,6 +33,48 @@ except ImportError:
     logger.warning("MLScoringLayer not available, using heuristic scoring only")
 
 
+# Raw ontology IDs that leaked through as disease *names* because the entity map
+# could not resolve them. entity_maps.json covers MeSH only, while the DRKG walk
+# also traverses DOID nodes, so disease_name() falls back to the bare ID for
+# those. They are not names and must never reach a candidate list.
+_UNRESOLVED_NAME_RE = re.compile(r"^(MESH|DOID|OMIM|UMLS|EFO|MONDO|ORPHANET)[:_]", re.IGNORECASE)
+
+
+def _is_unresolved_disease_name(name: str) -> bool:
+    """True when `name` is a bare ontology identifier rather than a disease name."""
+    return bool(name) and bool(_UNRESOLVED_NAME_RE.match(name.strip()))
+
+
+# Agent registry: name -> module path + class name.
+#
+# Module scope rather than built in MasterAgent.__init__ so it can be checked
+# without constructing a MasterAgent -- which loads the 155MB DRKG embedding
+# matrix via MLScoringLayer and is far too heavy for a unit test.
+AGENT_REGISTRY: Dict[str, Dict[str, str]] = {
+    "clinical_agent": {"module": "agents.clinical_agent", "class": "ClinicalTrialsAgent"},
+    "literature_agent": {"module": "agents.literature_agent", "class": "LiteratureAgent"},
+    "safety_agent": {"module": "agents.safety_agent", "class": "SafetyAgent"},
+    "patent_agent": {"module": "agents.patent_agent", "class": "PatentAgent"},
+    "molecular_agent": {"module": "agents.molecular_agent", "class": "MolecularAgent"},
+    "drug_profiler_agent": {"module": "agents.drug_profiler_agent", "class": "DrugProfilerAgent"},
+    "indication_discovery_agent": {"module": "agents.indication_discovery_agent", "class": "IndicationDiscoveryAgent"},
+    "biomarker_agent": {"module": "agents.biomarker_agent", "class": "BiomarkerAgent"},
+}
+
+
+def _squash_qvalue(q: float) -> float:
+    """
+    Map a q-value onto (0, 1) for display, without saturating.
+
+    The previous mapping, min(1, -log10(q)/10), hit exactly 1.000 for any
+    q <= 1e-10 and so gave identical scores to every strongly enriched
+    candidate. This form is strictly increasing over the whole float range;
+    ranking still uses DiseaseCandidate.sort_key(), never this value.
+    """
+    neglog = -math.log10(max(q, 1e-300))
+    return 1.0 - math.exp(-neglog / 10.0)
+
+
 # ============================================================================
 # Data Models & Enums
 # ============================================================================
@@ -48,7 +93,6 @@ class EvidenceDimension(str, Enum):
     SAFETY = "safety"
     PATENT = "patent"
     MOLECULAR = "molecular"
-    MARKET = "market"
     INTERNAL = "internal"
 
 
@@ -58,6 +102,42 @@ class ConfidenceTier(str, Enum):
     TIER_2_MECHANISTIC = "tier_2_mechanistically_supported"  # Good overlap + any lit + acceptable safety
     TIER_3_SPECULATIVE = "tier_3_speculative"  # Literature only, low mechanistic score
     ESCALATE_HUMAN = "escalate_human_review"  # Black-box warning, contradictions, pediatric concerns
+
+
+# Tier strings that turn up in `candidate['tier']`, in report order, with the
+# label each prints under. The summary used to test seven hardcoded strings and
+# silently drop anything else -- and two things else exist: `reject` (the
+# ReasoningAgent's post-evaluation verdict, a different outcome from the
+# Gate-1 `REJECT` even though it differs only in case) and `ERROR`. Metformin
+# in run 20260816-drugs5-evalall printed "22 evaluated" above buckets summing
+# to 12; the ten candidates that ran every agent and were then rejected on the
+# evidence appeared on no line of the report.
+TIER_REPORT_ORDER = [
+    ('BASELINE_APPROVED', 'Baseline Approved (FDA)'),
+    ('tier_1_confirmed', 'Tier 1 (Confirmed)'),
+    ('tier_2_plausible', 'Tier 2 (Plausible)'),
+    ('tier_3_speculative', 'Tier 3 (Speculative)'),
+    ('escalate_human_review', 'Escalate (Human Review)'),
+    ('BLOCKED_BY_PATENT', 'Blocked (Patent)'),
+    ('REJECT', 'Rejected (Gate 1)'),
+    ('reject', 'Rejected (evaluated, below threshold)'),
+    ('ERROR', 'Errored'),
+]
+
+
+def summarize_tiers(evaluated_candidates: List[Dict[str, Any]]) -> List[Tuple[str, int]]:
+    """Count candidates by tier, as (label, count) in report order.
+
+    The counts sum to `len(evaluated_candidates)` by construction: known tiers
+    are popped, and whatever is left over is reported under its raw name rather
+    than dropped. A new tier string added elsewhere in the pipeline then shows
+    up as an odd line in the report instead of quietly unbalancing it -- which
+    is the failure this replaced.
+    """
+    counts = Counter(c.get('tier') or 'UNKNOWN' for c in evaluated_candidates)
+    rows = [(label, counts.pop(tier, 0)) for tier, label in TIER_REPORT_ORDER]
+    rows.extend((f'Other ({tier})', count) for tier, count in sorted(counts.items()))
+    return rows
 
 
 class GateStage(str, Enum):
@@ -260,7 +340,6 @@ class TaskPlanner:
         "safety_agent": EvidenceDimension.SAFETY,
         "patent_agent": EvidenceDimension.PATENT,
         "molecular_agent": EvidenceDimension.MOLECULAR,
-        "market_agent": EvidenceDimension.MARKET,
         "internal_agent": EvidenceDimension.INTERNAL,
     }
     
@@ -276,11 +355,9 @@ class TaskPlanner:
             "molecular_agent",
         ]
         
-        # Optionally add patent, market, internal
+        # Optionally add patent, internal
         if query.options.get("include_patent", True):
             core_agents.append("patent_agent")
-        if query.options.get("include_market", True):
-            core_agents.append("market_agent")
         if query.options.get("use_internal_data", False):
             core_agents.append("internal_agent")
         
@@ -363,16 +440,42 @@ class MasterAgent:
         self.ml_scoring_layer = MLScoringLayer() if ML_AVAILABLE else None
         logger.info(f"ML scoring: {'enabled' if self.ml_scoring_layer else 'disabled'}")
         self.approved_detector = get_detector()  # Detect FDA-approved drug-indication pairs
-        # Agent registry: module path -> class name
-        self.agent_registry: Dict[str, Dict[str, str]] = {
-            "clinical_agent": {"module": "agents.clinical_agent", "class": "ClinicalTrialsAgent"},
-            "literature_agent": {"module": "agents.literature_agent", "class": "LiteratureAgent"},
-            "safety_agent": {"module": "agents.safety_agent", "class": "SafetyAgent"},
-            "patent_agent": {"module": "agents.patent_agent", "class": "PatentAgent"},
-            "market_agent": {"module": "agents.market_agent", "class": "MarketAgent"},
-            "molecular_agent": {"module": "agents.molecular_agent", "class": "MolecularAgent"},
-        }
+        self.agent_registry: Dict[str, Dict[str, str]] = dict(AGENT_REGISTRY)
+        # Agents are constructed once and reused for the life of this
+        # MasterAgent (see _get_agent).
+        self._agent_instances: Dict[str, Any] = {}
         logger.info("MasterAgent initialized")
+
+    def _get_agent(self, agent_name: str):
+        """Return a shared instance of an agent, constructing it on first use.
+
+        Previously every candidate re-imported and re-constructed all nine
+        agents, which meant paying every model load and connector setup once
+        per candidate instead of once per process.
+
+        Reuse is only safe because no agent keeps per-call state that outlives
+        the call *unset*. Two places do write per-call state onto long-lived
+        objects, and both write it at the top of their entry point before any
+        read:
+
+          * DrugProfilerAgent.run sets self.current_drug_name first thing
+            (drug_profiler_agent.py), read later by the KB fallbacks.
+          * LiteratureAgent.ingest_papers sets drug_name/indication on every
+            connector before iterating (literature_agent.py), read by
+            PubMedConnector.search.
+
+        tests/test_agent_reuse.py locks this in. If you add per-call state to
+        an agent, set it at entry or this optimisation goes stale silently.
+        """
+        if agent_name not in self.agent_registry:
+            raise ValueError(f"Unknown agent: {agent_name}")
+
+        if agent_name not in self._agent_instances:
+            meta = self.agent_registry[agent_name]
+            module = importlib.import_module(meta["module"])
+            self._agent_instances[agent_name] = getattr(module, meta["class"])()
+
+        return self._agent_instances[agent_name]
     
     # ========================================================================
     # Public API
@@ -562,6 +665,132 @@ class MasterAgent:
     # NEW: 2-Phase Pipeline for Drug-Only API (Master Plan Phase A)
     # ========================================================================
 
+    def _merge_kg_candidates(self, drug_name, drug_profile, ot_candidates, kg_options=None):
+        """
+        Add ABC (drug→gene→disease) candidates alongside the Open Targets list.
+
+        The two generators are NOT score-compatible: Open Targets emits a curated
+        association score, the KG walk emits a hypergeometric enrichment p-value.
+        Averaging or thresholding them on a shared scale would be meaningless, so
+        candidates are interleaved by within-source rank instead — Open Targets
+        first at each rank, since its candidates carry curated evidence. Anything
+        found by both sources is marked "both" and promoted to the front.
+        """
+        try:
+            from agents.indication_discovery_agent import DiseaseCandidate
+            from ml.mechanistic_explainer import MechanisticExplainer
+        except ImportError as exc:
+            logger.warning(f"KG discovery unavailable: {exc}")
+            return ot_candidates
+
+        # Reuse the explainer the ML layer already loaded — DRKG is ~380MB and
+        # a second instance would parse it all over again.
+        explainer = getattr(self.ml_scoring_layer, "explainer", None) if self.ml_scoring_layer else None
+        if explainer is None:
+            explainer = MechanisticExplainer()
+        if not getattr(explainer, "ready", False):
+            logger.warning("KG discovery skipped: DRKG not loaded")
+            return ot_candidates
+
+        kg_options = kg_options or {}
+
+        known_targets = getattr(drug_profile, "known_targets", None) or []
+        symbols = [
+            t.get("target_gene_symbol") or t.get("target_name")
+            for t in known_targets
+            if isinstance(t, dict) and (t.get("target_gene_symbol") or t.get("target_name"))
+        ]
+
+        try:
+            kg_hits = explainer.discover_diseases(
+                drug_name,
+                target_symbols=symbols,
+                min_bridging_genes=int(kg_options.get('min_bridging_genes', 2)),
+                max_qvalue=float(kg_options.get('max_qvalue', 0.05)),
+                max_results=int(kg_options.get('kg_max_results', 25)),
+            )
+        except Exception as exc:
+            logger.warning(f"KG discovery failed: {exc}")
+            return ot_candidates
+
+        if not kg_hits:
+            logger.info("KG discovery: no enriched candidates")
+            return ot_candidates
+
+        approved = {i.lower().strip() for i in (getattr(drug_profile, "approved_indications", None) or [])}
+        ot_by_name = {c.disease_name.lower().strip(): c for c in ot_candidates}
+
+        kg_candidates = []
+        for hit in kg_hits:
+            name = hit["disease_name"]
+            key = name.lower().strip()
+            if key in approved or _is_unresolved_disease_name(name):
+                continue
+
+            existing = ot_by_name.get(key)
+            if existing is not None:
+                # Independently corroborated by both generators
+                existing.source = "both"
+                existing.discovery_evidence = hit
+                existing.q_value = hit.get("q_value")
+                existing.p_value = hit.get("p_value")
+                existing.fold_enrichment = hit.get("fold_enrichment")
+                existing.n_bridging_genes = hit.get("n_bridging_genes")
+                existing.specificity = hit.get("specificity")
+                existing.n_tests = hit.get("n_tests")
+                continue
+
+            q = hit.get("q_value", hit["p_value"])
+            kg_candidates.append(DiseaseCandidate(
+                disease_name=name,
+                disease_id=hit["disease"],
+                # Display only, NOT comparable to Open Targets' score. Ranking uses
+                # sort_key() over the statistics below. The previous form,
+                # min(1, -log10(p)/10), pinned everything with p < 1e-10 to exactly
+                # 1.000, leaving the strongest candidates mutually unrankable.
+                mechanistic_score=round(_squash_qvalue(q), 3),
+                linking_targets=[g["gene_label"].split(" (")[0] for g in hit["genes"]],
+                target_scores={},
+                therapeutic_area=None,
+                confidence="HIGH" if q < 1e-4 else "MEDIUM",
+                evidence_count=hit["n_bridging_genes"],
+                source="kg_abc",
+                discovery_evidence=hit,
+                q_value=q,
+                p_value=hit["p_value"],
+                fold_enrichment=hit.get("fold_enrichment"),
+                n_bridging_genes=hit.get("n_bridging_genes"),
+                specificity=hit.get("specificity"),
+                n_tests=hit.get("n_tests"),
+            ))
+
+        # Each source is ranked by its own total order, then the two lists are
+        # interleaved. The scores are not on a common scale — a curated Open
+        # Targets association versus a hypergeometric q-value — so there is no
+        # honest fused ordering, and inventing one would be indefensible. Report
+        # precision@k separately per source as well as for this merged list.
+        both = sorted([c for c in ot_candidates if c.source == "both"],
+                      key=lambda c: c.sort_key())
+        ot_only = sorted([c for c in ot_candidates if c.source != "both"],
+                         key=lambda c: c.sort_key())
+        kg_candidates.sort(key=lambda c: c.sort_key())
+
+        merged = list(both)
+        for i in range(max(len(ot_only), len(kg_candidates))):
+            if i < len(ot_only):
+                merged.append(ot_only[i])
+            if i < len(kg_candidates):
+                merged.append(kg_candidates[i])
+
+        for rank, candidate in enumerate(merged, start=1):
+            candidate.rank = rank
+
+        logger.info(
+            f"Candidate merge: {len(ot_only)} Open Targets-only, "
+            f"{len(kg_candidates)} KG-only (novel), {len(both)} corroborated by both"
+        )
+        return merged
+
     def discover_and_evaluate(self, drug_name: str, options: Optional[Dict] = None) -> Dict[str, Any]:
         """
         NEW ENTRY POINT for drug-only API with 2-phase pipeline:
@@ -572,16 +801,13 @@ class MasterAgent:
           3. Return top 5 disease candidates ranked by mechanistic_score
         
         Phase 2 - EVALUATION (for each candidate):
-          1. MolecularAgent (Stage 1 gate: overlap < 0.15 → REJECT)
+          1. MolecularAgent (Stage 1 gate: no shared target → REJECT)
           2. PatentAgent (Stage 2 gate: blocking patent → BLOCK)
           3. LiteratureAgent
           4. SafetyAgent (Stage 3 gate: hard_stop → ESCALATE but continue)
           5. ClinicalAgent
-          6. MarketAgent
-          7. RegulatoryAgent
-          8. EXIMAgent
-          9. BiomarkerAgent
-         10. ReasoningAgent → Assign tier (Tier 1/2/3/Escalate/Insufficient)
+          6. BiomarkerAgent (unscored metadata: pharmacogenomic variants)
+          7. ReasoningAgent → Assign tier (Tier 1/2/3/Escalate/Insufficient)
         
         Returns:
             {
@@ -602,6 +828,9 @@ class MasterAgent:
         if options is None:
             options = {}
 
+        # Off by default — see the short-circuit block in Phase 2 for why.
+        baseline_shortcircuit = bool(options.get('baseline_shortcircuit', False))
+
         logger.info(f"\n{'='*80}")
         logger.info(f"🚀 2-PHASE PIPELINE START: {drug_name}")
         logger.info(f"{'='*80}\n")
@@ -612,21 +841,28 @@ class MasterAgent:
         # Step 1: DrugProfiler - Get drug profile from ChEMBL
         logger.info("Step 1/2: DrugProfilerAgent querying ChEMBL...")
         try:
-            drug_profiler_module = importlib.import_module("agents.drug_profiler_agent")
-            DrugProfilerAgent = getattr(drug_profiler_module, "DrugProfilerAgent")
-            drug_profiler = DrugProfilerAgent()
+            drug_profiler = self._get_agent("drug_profiler_agent")
             drug_profile = drug_profiler.run(drug_name)
-            logger.info(f"✅ DrugProfiler complete: {drug_profile.chembl_id}, {len(drug_profile.known_targets)} targets")
+            if not getattr(drug_profile, 'lookup_failed', False):
+                logger.info(f"✅ DrugProfiler complete: {drug_profile.chembl_id}, "
+                            f"{len(drug_profile.known_targets)} targets")
         except Exception as e:
             logger.error(f"❌ DrugProfiler failed: {e}")
             return {'error': f'DrugProfiler failed: {e}', 'drug_name': drug_name}
 
+        # An unreachable ChEMBL is an error, not a drug with nothing to say.
+        # run_batch writes `error` results to errors/ and retries them on
+        # resume, whereas a 0-candidate success is written to results/ and
+        # skipped forever -- which is how a five-minute outage would silently
+        # remove a drug from a multi-hour batch.
+        if getattr(drug_profile, 'lookup_failed', False):
+            logger.error(f"❌ DrugProfiler could not reach ChEMBL for {drug_name}")
+            return {'error': drug_profile.error, 'drug_name': drug_name}
+
         # Step 2: IndicationDiscovery - Find disease candidates via Open Targets
         logger.info("Step 2/2: IndicationDiscoveryAgent querying Open Targets...")
         try:
-            indication_discovery_module = importlib.import_module("agents.indication_discovery_agent")
-            IndicationDiscoveryAgent = getattr(indication_discovery_module, "IndicationDiscoveryAgent")
-            discovery_agent = IndicationDiscoveryAgent()
+            discovery_agent = self._get_agent("indication_discovery_agent")
             if hasattr(drug_profile, "to_dict"):
                 drug_profile_payload = drug_profile.to_dict()
             elif hasattr(drug_profile, "__dict__"):
@@ -641,6 +877,12 @@ class MasterAgent:
             logger.error(f"❌ IndicationDiscovery failed: {e}")
             return {'error': f'IndicationDiscovery failed: {e}', 'drug_name': drug_name, 'chembl_id': drug_profile.chembl_id}
 
+        # Step 2b: Second, independent candidate generator — ABC traversal over DRKG.
+        # Open Targets can only return diseases already curated against the drug's
+        # targets. The KG walk reaches diseases linked through bridging genes by
+        # literature-mined edges, which is where genuinely unlinked candidates live.
+        candidates = self._merge_kg_candidates(drug_name, drug_profile, candidates, kg_options=options)
+
         if len(candidates) == 0:
             logger.warning("⚠️  No disease candidates found for drug")
             return {
@@ -652,16 +894,30 @@ class MasterAgent:
 
         logger.info(f"\n📊 Phase 1 Complete: Top {len(candidates)} candidates:")
         for i, candidate in enumerate(candidates[:5], 1):
-            logger.info(f"  {i}. {candidate.disease_name} (score: {candidate.mechanistic_score:.3f})")
+            logger.info(f"  {i}. {candidate.disease_name} "
+                        f"(score: {candidate.mechanistic_score:.3f}, src: {candidate.source})")
 
-        # ========== HACKATHON OPTIMIZATION: Only evaluate TOP 3 candidates ==========
-        MAX_CANDIDATES_TO_EVALUATE = 3
-        candidates_to_evaluate = candidates[:MAX_CANDIDATES_TO_EVALUATE]
-        logger.info(f"\n⚡ PERFORMANCE OPTIMIZATION: Evaluating only TOP {len(candidates_to_evaluate)} candidates (out of {len(candidates)} discovered)")
-        logger.info(f"   This reduces processing time from ~{len(candidates)*2}min to ~{len(candidates_to_evaluate)*1.4}min\n")
+        # Candidate cap. Default 3 keeps an interactive run fast; evaluation runs
+        # must raise it (or pass evaluate_all) because no distributional claim
+        # survives a top-3 cut — metformin produces ~21 novel candidates.
+        if options.get('evaluate_all'):
+            candidates_to_evaluate = candidates
+        else:
+            max_candidates = int(options.get('max_candidates', 3))
+            candidates_to_evaluate = candidates[:max_candidates]
+
+        if len(candidates_to_evaluate) < len(candidates):
+            logger.info(
+                f"\n⚡ Evaluating top {len(candidates_to_evaluate)} of {len(candidates)} "
+                f"discovered candidates (~{len(candidates_to_evaluate)*1.4:.0f}min). "
+                f"{len(candidates) - len(candidates_to_evaluate)} not assessed — "
+                f"pass evaluate_all=True or raise max_candidates for a full run.\n"
+            )
+        else:
+            logger.info(f"\n⚡ Evaluating all {len(candidates_to_evaluate)} discovered candidates\n")
 
         # ========== PHASE 2: SEQUENTIAL EVALUATION ==========
-        logger.info(f"\n📍 PHASE 2: 10-STAGE EVALUATION (with gates at stages 1, 2, 3)\n")
+        logger.info(f"\n📍 PHASE 2: 7-STAGE EVALUATION (with gates at stages 1, 2, 4)\n")
 
         evaluated_candidates = []
 
@@ -676,6 +932,11 @@ class MasterAgent:
                 'indication': indication,
                 'mechanistic_score': candidate.mechanistic_score,
                 'linking_targets': candidate.linking_targets,
+                # Which generator proposed this candidate. Without these the
+                # output defaults every candidate to "opentargets", mislabelling
+                # KG-discovered ones as curated — the opposite of the claim.
+                'source': getattr(candidate, 'source', 'opentargets'),
+                'discovery_evidence': getattr(candidate, 'discovery_evidence', None),
                 'tier': None,
                 'gate_results': {},
                 'agent_results': {},
@@ -683,9 +944,15 @@ class MasterAgent:
                 'exit_reason': None
             }
 
-            # ========== CRITICAL FIX (Priority 2): Check if this is an FDA-approved baseline case ==========
-            # If sildenafil-for-ED, metformin-for-diabetes, etc. → skip repurposing pipeline, return baseline validation
-            if self.approved_detector.is_approved(drug_name, indication):
+            # Baseline short-circuit: if this pair is a known approved indication,
+            # skip the pipeline and return it as a validation case rather than a
+            # repurposing candidate.
+            #
+            # OFF by default. It assigns a fixed composite of 0.95 from an 11-entry
+            # hand-written table, so on any drug list beyond those few it awards
+            # unearned scores to whatever collides with the table. Interactive demos
+            # can opt in with baseline_shortcircuit=True; evaluation runs must not.
+            if baseline_shortcircuit and self.approved_detector.is_approved(drug_name, indication):
                 approval_info = self.approved_detector.get_approval_info(drug_name, indication)
                 logger.info(f"✅ ✅ ✅ BASELINE VALIDATION CASE DETECTED ✅ ✅ ✅")
                 logger.info(f"   Drug: {drug_name}")
@@ -717,11 +984,23 @@ class MasterAgent:
 
             try:
                 # === Stage 1: Molecular (GATE 1) ===
-                logger.info("Stage 1/10: MolecularAgent (GATE 1: overlap < 0.15 → REJECT)...")
-                molecular_module = importlib.import_module("agents.molecular_agent")
-                MolecularAgent = getattr(molecular_module, "MolecularAgent")
-                molecular_agent = MolecularAgent()
-                molecular_result = molecular_agent.run(drug_name, indication)
+                logger.info("Stage 1/7: MolecularAgent (GATE 1: no shared target → REJECT)...")
+                molecular_agent = self._get_agent("molecular_agent")
+                # For KG-discovered candidates, hand the gate the same bridging
+                # genes that produced the candidate. Otherwise Stage 1 evaluates
+                # it against an unrelated (often far smaller) target list and
+                # rejects it without ever assessing it on its merits.
+                evidence = candidate_result.get('discovery_evidence') or {}
+                kg_genes = list(evidence.get('bridging_gene_symbols') or [])
+
+                molecular_result = molecular_agent.run(
+                    drug_name, indication, extra_drug_targets=kg_genes or None
+                )
+                # Carry the traversal statistics alongside the molecular result so
+                # the reasoning agent can weigh the enrichment that proposed this
+                # candidate, not just the target overlap that validated it.
+                if evidence:
+                    molecular_result['discovery_evidence'] = evidence
                 candidate_result['agent_results']['molecular'] = molecular_result
 
                 if not molecular_result.get('gate_passed', True):
@@ -736,12 +1015,13 @@ class MasterAgent:
                 logger.info(f"✅ Stage 1 passed: overlap={molecular_result.get('overlap_score', 0):.3f}")
 
                 # === Stage 2: Patent (GATE 2) ===
-                logger.info("Stage 2/10: PatentAgent (GATE 2: blocking patent → BLOCK)...")
-                patent_module = importlib.import_module("agents.patent_agent")
-                PatentAgent = getattr(patent_module, "PatentAgent")
-                patent_agent = PatentAgent()
+                logger.info("Stage 2/7: PatentAgent (GATE 2: blocking patent → BLOCK)...")
+                patent_agent = self._get_agent("patent_agent")
                 patent_result = patent_agent.run(drug_name, indication)
                 candidate_result['agent_results']['patent'] = patent_result
+
+                patent_status = patent_result.get('patent_status', 'unknown')
+                candidate_result['patent_status'] = patent_status
 
                 if patent_result.get('hard_veto', False):
                     logger.warning(f"❌ STAGE 2 GATE FAILED: {patent_result.get('hard_veto_reason')}")
@@ -752,22 +1032,24 @@ class MasterAgent:
                     logger.info(f"⏭️  Skipping remaining stages for {indication}\n")
                     continue
 
-                logger.info("✅ Stage 2 passed: no blocking patents")
+                if patent_status == 'unknown':
+                    # Proceeding without a verdict, not with a clean one. Recorded
+                    # so it can be excluded from any reported FTO rate.
+                    candidate_result.setdefault('gates_skipped', []).append('patent')
+                    logger.warning("⚠️  Stage 2 SKIPPED: freedom-to-operate unknown (no authoritative source)")
+                else:
+                    logger.info("✅ Stage 2 passed: no blocking patents")
 
                 # === Stage 3: Literature ===
-                logger.info("Stage 3/10: LiteratureAgent...")
-                literature_module = importlib.import_module("agents.literature_agent")
-                LiteratureAgent = getattr(literature_module, "LiteratureAgent")
-                literature_agent = LiteratureAgent()
+                logger.info("Stage 3/7: LiteratureAgent...")
+                literature_agent = self._get_agent("literature_agent")
                 literature_result = literature_agent.run(drug_name, indication)
                 candidate_result['agent_results']['literature'] = literature_result
                 logger.info(f"✅ Stage 3 complete: {literature_result.get('paper_count', 0)} papers, grade {literature_result.get('grade', 'E')}")
 
                 # === Stage 4: Safety (GATE 3 - soft gate) ===
-                logger.info("Stage 4/10: SafetyAgent (GATE 3: hard_stop → ESCALATE but continue)...")
-                safety_module = importlib.import_module("agents.safety_agent")
-                SafetyAgent = getattr(safety_module, "SafetyAgent")
-                safety_agent = SafetyAgent()
+                logger.info("Stage 4/7: SafetyAgent (GATE 3: hard_stop → ESCALATE but continue)...")
+                safety_agent = self._get_agent("safety_agent")
                 population = options.get('population', 'general_adult')
                 safety_result = safety_agent.run(drug_name, indication, population=population)
                 candidate_result['agent_results']['safety'] = safety_result.__dict__ if hasattr(safety_result, '__dict__') else safety_result
@@ -779,57 +1061,30 @@ class MasterAgent:
                     logger.info(f"✅ Stage 4 passed: safety_score={candidate_result['agent_results']['safety'].get('safety_score', 0):.3f}")
 
                 # === Stage 5: Clinical ===
-                logger.info("Stage 5/10: ClinicalAgent...")
-                clinical_module = importlib.import_module("agents.clinical_agent")
-                ClinicalTrialsAgent = getattr(clinical_module, "ClinicalTrialsAgent")
-                clinical_agent = ClinicalTrialsAgent()
+                logger.info("Stage 5/7: ClinicalAgent...")
+                clinical_agent = self._get_agent("clinical_agent")
                 clinical_result = clinical_agent.run(drug_name, indication)
                 candidate_result['agent_results']['clinical'] = clinical_result
                 logger.info(f"✅ Stage 5 complete: {clinical_result.get('trial_count', 0)} trials")
 
-                # === Stage 6: Market ===
-                logger.info("Stage 6/10: MarketAgent...")
-                market_module = importlib.import_module("agents.market_agent")
-                MarketAgent = getattr(market_module, "MarketAgent")
-                market_agent = MarketAgent()
-                market_result = market_agent.run(drug_name, indication, options={'failed_trials': clinical_result.get('failed_trials', [])})
-                candidate_result['agent_results']['market'] = market_result
-                
-                # CRITICAL FIX: Check tam_estimate exists before logging
-                tam_value = 0
-                if market_result.get('tam_estimate') and isinstance(market_result['tam_estimate'], dict):
-                    tam_value = market_result['tam_estimate'].get('tam_usd', 0)
-                logger.info(f"✅ Stage 6 complete: TAM=${tam_value:.0f}M, label={market_result.get('opportunity_label', 'None')}")
+                # Stages 6-8 (Market, Regulatory, EXIM) were removed.
+                #
+                # Market intelligence had no free, citable data source — its
+                # connectors returned fabricated figures. Regulatory and EXIM were
+                # hardcoded constant tables (approval timelines, COGS per unit)
+                # with no provenance, and neither fed any scoring dimension, so
+                # removing them changes no score. Reporting numbers that trace to
+                # an invented lookup table is worse than not reporting them.
 
-                # === Stage 7: Regulatory ===
-                logger.info("Stage 7/10: RegulatoryAgent...")
-                regulatory_module = importlib.import_module("agents.regulatory_agent")
-                RegulatoryAgent = getattr(regulatory_module, "RegulatoryAgent")
-                regulatory_agent = RegulatoryAgent()
-                regulatory_result = regulatory_agent.run(drug_name, indication, drug_profile)
-                candidate_result['agent_results']['regulatory'] = regulatory_result.__dict__ if hasattr(regulatory_result, '__dict__') else regulatory_result
-                logger.info(f"✅ Stage 7 complete: pathway={candidate_result['agent_results']['regulatory'].get('recommended_pathway', 'Unknown')}")
-
-                # === Stage 8: EXIM ===
-                logger.info("Stage 8/10: EXIMAgent...")
-                exim_module = importlib.import_module("agents.exim_agent")
-                EXIMAgent = getattr(exim_module, "EXIMAgent")
-                exim_agent = EXIMAgent()
-                exim_result = exim_agent.run(drug_name, indication, drug_profile)
-                candidate_result['agent_results']['exim'] = exim_result.__dict__ if hasattr(exim_result, '__dict__') else exim_result
-                logger.info(f"✅ Stage 8 complete: COGS=${candidate_result['agent_results']['exim'].get('estimated_cogs_per_unit', 0):.2f}")
-
-                # === Stage 9: Biomarker ===
-                logger.info("Stage 9/10: BiomarkerAgent...")
-                biomarker_module = importlib.import_module("agents.biomarker_agent")
-                BiomarkerAgent = getattr(biomarker_module, "BiomarkerAgent")
-                biomarker_agent = BiomarkerAgent()
+                # === Stage 6: Biomarker ===
+                logger.info("Stage 6/7: BiomarkerAgent...")
+                biomarker_agent = self._get_agent("biomarker_agent")
                 biomarker_result = biomarker_agent.run(drug_name, indication, drug_profile.known_targets)
                 candidate_result['agent_results']['biomarker'] = biomarker_result.__dict__ if hasattr(biomarker_result, '__dict__') else biomarker_result
-                logger.info(f"✅ Stage 9 complete: {len(candidate_result['agent_results']['biomarker'].get('pharmacogenomic_variants', []))} variants")
+                logger.info(f"✅ Stage 6 complete: {len(candidate_result['agent_results']['biomarker'].get('pharmacogenomic_variants', []))} variants")
 
-                # === Stage 10: Reasoning (Tier Assignment) ===
-                logger.info("Stage 10/10: ReasoningAgent (tiered decision logic)...")
+                # === Stage 7: Reasoning (Tier Assignment) ===
+                logger.info("Stage 7/7: ReasoningAgent (tiered decision logic)...")
                 reasoning_input = [{
                     'drug': drug_name,
                     'indication': indication,
@@ -843,10 +1098,10 @@ class MasterAgent:
                     candidate_result['composite_score'] = hypothesis.composite_score
                     candidate_result['confidence'] = hypothesis.confidence
                     candidate_result['explanation'] = hypothesis.explanation
-                    logger.info(f"✅ Stage 10 complete: TIER={candidate_result['tier']}, score={hypothesis.composite_score:.3f}")
+                    logger.info(f"✅ Stage 7 complete: TIER={candidate_result['tier']}, score={hypothesis.composite_score:.3f}")
                 else:
                     candidate_result['tier'] = 'INSUFFICIENT_EVIDENCE'
-                    logger.warning("⚠️  Stage 10: No hypothesis generated")
+                    logger.warning("⚠️  Stage 7: No hypothesis generated")
 
                 # === ML Scoring Enhancement ===
                 if self.ml_scoring_layer:
@@ -859,10 +1114,21 @@ class MasterAgent:
                         candidate_result['ml_scores'] = ml_result
 
                         meta_score = ml_result.get('meta_score', 0.5)
-                        if not ml_result.get('fallback_used', True):
+                        # affects_composite is true only when real KG/ML model scores
+                        # (DRKG / HGTDR / TxGNN) were available. It used to also fire
+                        # whenever the meta-learner ran, which pushed that model's
+                        # fabricated-feature output into every composite — see
+                        # META_LEARNER_TRUSTED in ml/ml_scoring_layer.py.
+                        if ml_result.get('affects_composite', False):
                             original_score = candidate_result.get('composite_score', 0.5)
                             candidate_result['composite_score'] = (0.6 * original_score) + (0.4 * meta_score)
-                            logger.info(f"ML score blended: {original_score:.3f} → {candidate_result['composite_score']:.3f}")
+                            logger.info(
+                                f"ML score blended ({ml_result.get('models_used', 0)} model(s), "
+                                f"meta-learner={'used' if ml_result.get('agent_meta_used') else 'excluded (untrusted)'}): "
+                                f"{original_score:.3f} → {candidate_result['composite_score']:.3f}"
+                            )
+                        else:
+                            logger.info("No independent model score available — composite unchanged")
                     except Exception as e:
                         logger.warning(f"ML scoring failed for {indication}: {e}")
                         candidate_result['ml_scores'] = {'error': str(e), 'fallback_used': True}
@@ -880,14 +1146,10 @@ class MasterAgent:
         logger.info(f"\n{'='*80}")
         logger.info(f"🏁 2-PHASE PIPELINE COMPLETE: {drug_name}")
         logger.info(f"   Candidates discovered: {len(candidates)}")
-        logger.info(f"   Candidates evaluated: {len(evaluated_candidates)} (Top 3 for demo speed)")
-        logger.info(f"   Baseline Approved (FDA): {sum(1 for c in evaluated_candidates if c['tier'] == 'BASELINE_APPROVED')}")
-        logger.info(f"   Tier 1 (Confirmed): {sum(1 for c in evaluated_candidates if c['tier'] == 'tier_1_confirmed')}")
-        logger.info(f"   Tier 2 (Plausible): {sum(1 for c in evaluated_candidates if c['tier'] == 'tier_2_plausible')}")
-        logger.info(f"   Tier 3 (Speculative): {sum(1 for c in evaluated_candidates if c['tier'] == 'tier_3_speculative')}")
-        logger.info(f"   Escalate (Human Review): {sum(1 for c in evaluated_candidates if c['tier'] == 'escalate_human_review')}")
-        logger.info(f"   Blocked (Patent): {sum(1 for c in evaluated_candidates if c['tier'] == 'BLOCKED_BY_PATENT')}")
-        logger.info(f"   Rejected (Gate 1): {sum(1 for c in evaluated_candidates if c['tier'] == 'REJECT')}")
+        logger.info(f"   Candidates evaluated: {len(evaluated_candidates)} of "
+                    f"{len(candidates)} discovered")
+        for label, count in summarize_tiers(evaluated_candidates):
+            logger.info(f"   {label}: {count}")
         logger.info(f"{'='*80}\n")
 
         return {
@@ -996,7 +1258,7 @@ class MasterAgent:
         Sequential gating pipeline that replaces parallel dispatch.
         Each stage acts as a gate - if criteria not met, pipeline stops.
         
-        STAGE 1: Mechanistic gate (overlap_score > 0.15)
+        STAGE 1: Mechanistic gate (>= 1 shared drug target / disease gene)
         STAGE 2: Literature gate (mechanism-guided search)  
         STAGE 3: Safety gate (population-specific thresholds)
         STAGE 4: Clinical gate (dosing + failed trials)
@@ -1027,16 +1289,15 @@ class MasterAgent:
             
             overlap_score = mol_result.get("overlap_score", 0.0)
             overlapping_targets = mol_result.get("overlapping_targets", [])
-            gate_passed = mol_result.get("gate_passed", overlap_score >= 0.15)
-            gate_threshold_used = mol_result.get("gate_threshold_used", 0.15)
+            has_mechanism = bool(mol_result.get(
+                "has_mechanistic_overlap", len(overlapping_targets) > 0))
+            gate_passed = mol_result.get("gate_passed", has_mechanism)
             gate_rejection_reason = mol_result.get("gate_rejection_reason", "No mechanistic basis")
-            
+
             logger.info(f"Mechanistic overlap score: {overlap_score:.3f} ({len(overlapping_targets)} targets)")
-            
+
             if not gate_passed:
-                logger.warning(
-                    f"REJECTED at Stage 1: overlap_score {overlap_score:.3f} < threshold {gate_threshold_used:.3f}"
-                )
+                logger.warning(f"REJECTED at Stage 1: {gate_rejection_reason}")
                 return GatingResult(
                     success=False,
                     stage=GateStage.STAGE_1_MECHANISTIC,
@@ -1152,7 +1413,8 @@ class MasterAgent:
             paper_count=lit_result.get("paper_count", 0),
             safety_score=safety_result.get("safety_transfer_score", 0.0),
             has_trials=clin_result.get("trial_count", 0) > 0,
-            contradictions=lit_result.get("contradictory_papers", 0)
+            contradictions=lit_result.get("contradictory_papers", 0),
+            has_mechanism=has_mechanism
         )
         
         logger.info(f"Final confidence tier: {tier.value}")
@@ -1176,62 +1438,67 @@ class MasterAgent:
         paper_count: int,
         safety_score: float,
         has_trials: bool,
-        contradictions: int
+        contradictions: int,
+        has_mechanism: Optional[bool] = None
     ) -> tuple[ConfidenceTier, List[str]]:
         """
         Assign confidence tier based on multi-stage evidence.
-        
-        Tier 1: overlap > 0.4 + Tier A/B lit + clean safety + trial data
-        Tier 2: overlap > 0.2 + any lit + acceptable safety
-        Tier 3: Literature only, overlap < 0.2
+
+        Tier 1: mechanism + Tier A/B lit + clean safety + trial data
+        Tier 2: mechanism + any lit + acceptable safety
+        Tier 3: Literature only, no mechanistic intersection
         Escalate: Contradictions or other concerns
+
+        The mechanistic condition used to be `overlap_score > 0.4` / `> 0.2`, which
+        only ever separated "any intersection" from "none" because that score
+        saturated at 1.0 (REPORT.md §6.8). overlap_score is now a true proportion,
+        so it is passed through for reporting while the tier test uses the explicit
+        boolean. has_mechanism defaults to the legacy threshold for callers that
+        don't supply it.
         """
+        if has_mechanism is None:
+            has_mechanism = overlap_score > 0.2
+
         flags = []
-        
+
         # Check for escalation conditions first
         if contradictions >= 3:
             flags.append("high_contradictions")
             return (ConfidenceTier.ESCALATE_HUMAN, flags)
-        
+
         # Tier 1: Confirmed Plausible
-        if (overlap_score > 0.4 and
+        if (has_mechanism and
             lit_tier in ["A", "B"] and
             safety_score > 0.7 and
             has_trials):
             flags.append("high_confidence")
             return (ConfidenceTier.TIER_1_CONFIRMED, flags)
-        
+
         # Tier 2: Mechanistically Supported
-        if overlap_score > 0.2 and paper_count > 0 and safety_score > 0.5:
+        if has_mechanism and paper_count > 0 and safety_score > 0.5:
             if not has_trials:
                 flags.append("first_mover_opportunity")
             return (ConfidenceTier.TIER_2_MECHANISTIC, flags)
-        
+
         # Tier 3: Speculative
-        if overlap_score < 0.2:
+        if not has_mechanism:
             flags.append("low_mechanistic_score")
         if lit_tier == "D":
             flags.append("computational_only")
-        
+
         return (ConfidenceTier.TIER_3_SPECULATIVE, flags)
     
     def _load_agent(self, agent_name: str):
         """Dynamically load an agent by name"""
         if agent_name not in self.agent_registry:
             raise ValueError(f"Unknown agent: {agent_name}")
-        meta = self.agent_registry[agent_name]
-        module = importlib.import_module(meta["module"])
-        agent_cls = getattr(module, meta["class"])
-        return agent_cls()
+        return self._get_agent(agent_name)
 
     def _execute_task(self, task: Task, query: DrugIndicationQuery) -> Dict[str, Any]:
         """Run the appropriate agent synchronously and return its result"""
         if task.agent_name not in self.agent_registry:
             raise ValueError(f"Unknown agent: {task.agent_name}")
-        meta = self.agent_registry[task.agent_name]
-        module = importlib.import_module(meta["module"])
-        agent_cls = getattr(module, meta["class"])
-        agent = agent_cls()
+        agent = self._get_agent(task.agent_name)
         if not hasattr(agent, "run"):
             raise AttributeError(f"Agent {task.agent_name} missing run() method")
         result = agent.run(drug_name=query.drug_name, indication=query.indication)

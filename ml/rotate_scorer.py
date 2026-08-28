@@ -419,6 +419,19 @@ class DRKGScorer:
         drkg_key = DISEASE_TO_DRKG.get(key)
         if drkg_key and drkg_key in self.entity_to_id:
             return drkg_key
+
+        # The hand-typed DISEASE_TO_DRKG above covers ~151 names; the generated
+        # map covers ~49k names and synonyms across all 4,765 DRKG diseases.
+        # Without this, most pairs are judged out-of-vocab and the real TransE
+        # score is silently replaced by the 0.5 fallback.
+        try:
+            from ml.mechanistic_explainer import resolve_disease as _resolve_generated
+            generated = _resolve_generated(disease_name)
+            if generated and generated in self.entity_to_id:
+                return generated
+        except Exception:
+            pass
+
         # Fallback: fuzzy prefix match
         for ename in self.entity_to_id:
             if ename.startswith("Disease::") and key in ename.lower():

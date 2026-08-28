@@ -13,6 +13,9 @@ Cross-references with disease genetic architecture when available.
 import os
 import logging
 import requests
+
+# All outbound HTTP goes through utils.http_client for caching + rate limiting.
+from utils.http_client import get as http_get
 from typing import Dict, List, Any, Optional
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, UTC
@@ -205,7 +208,7 @@ class BiomarkerAgent:
             headers = {"Authorization": f"Bearer {self.api_key}"}
             params = {"query": drug_name, "type": "Chemical"}
             
-            response = requests.get(search_url, headers=headers, params=params, timeout=self.timeout)
+            response = http_get("pharmgkb", search_url, headers=headers, params=params, timeout=self.timeout)
             response.raise_for_status()
             
             search_data = response.json()
@@ -220,7 +223,7 @@ class BiomarkerAgent:
             annotations_url = f"{self.pharmgkb_base_url}/clinicalAnnotation"
             params = {"drugId": drug_id}
             
-            response = requests.get(annotations_url, headers=headers, params=params, timeout=self.timeout)
+            response = http_get("pharmgkb", annotations_url, headers=headers, params=params, timeout=self.timeout)
             response.raise_for_status()
             
             annotations = response.json().get('data', [])

@@ -30,5 +30,6 @@ ENV PORT=8000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
     CMD python -c "import requests; requests.get('http://localhost:8000/health')"
 
-# Run the application
-CMD ["python", "src/api.py"]
+# Run the application. The layout is flat -- there is no src/ package, and the
+# previous `src/api.py` path meant this image could never start.
+CMD ["python", "api.py"]

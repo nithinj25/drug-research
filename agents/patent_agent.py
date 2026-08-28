@@ -18,6 +18,9 @@ from datetime import datetime, timedelta
 import uuid
 import logging
 import requests
+
+# All outbound HTTP goes through utils.http_client for caching + rate limiting.
+from utils.http_client import get as http_get, post as http_post
 import json
 from abc import ABC, abstractmethod
 import os
@@ -30,18 +33,45 @@ try:
 except ImportError:
     pass
 
-# LangChain imports
+# LLM access goes through utils.llm_client, which imports langchain lazily.
+from utils.llm_client import get_llm
+
+# Only langchain_core.embeddings is imported at module scope, because
+# SentenceTransformerEmbeddings below subclasses Embeddings at class-definition
+# time -- the name must exist on import or this module raises NameError and
+# every candidate fails at pipeline Stage 2, defeating the fallback this
+# try/except exists to provide. Everything heavier (FAISS, the text splitter,
+# SentenceTransformer/torch) is imported on first use instead: at module scope
+# those cost minutes on a network filesystem, and the scoring and gating paths
+# never touch them.
 try:
-    from langchain_openai import ChatOpenAI
-    from langchain_groq import ChatGroq
-    from langchain_community.vectorstores import FAISS
-    from langchain_text_splitters import RecursiveCharacterTextSplitter
-    from langchain_core.documents import Document
     from langchain_core.embeddings import Embeddings
-    from sentence_transformers import SentenceTransformer
-    LANGCHAIN_AVAILABLE = True
 except ImportError:
-    LANGCHAIN_AVAILABLE = False
+    Embeddings = object
+
+_LC = {}
+
+
+def _langchain_vectorstore():
+    """Import FAISS/splitter/Document/SentenceTransformer on demand.
+
+    Returns {} if unavailable, which every caller treats as "no vector store".
+    """
+    if not _LC:
+        try:
+            from langchain_community.vectorstores import FAISS
+            from langchain_core.documents import Document
+            from langchain_text_splitters import RecursiveCharacterTextSplitter
+            from sentence_transformers import SentenceTransformer
+
+            _LC.update(
+                FAISS=FAISS, Document=Document,
+                RecursiveCharacterTextSplitter=RecursiveCharacterTextSplitter,
+                SentenceTransformer=SentenceTransformer,
+            )
+        except ImportError:
+            _LC["unavailable"] = True
+    return {} if _LC.get("unavailable") else _LC
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -186,11 +216,24 @@ class FTOReport:
 
 class PatentSourceConnector(ABC):
     """Base class for patent database connectors"""
-    
+
     def __init__(self, name: str):
         self.name = name
         self.base_url = ""
-    
+        # Whether the most recent search actually reached the source. False means
+        # the empty result set is unknowable, not evidence of no patents. Starts
+        # False so a connector that never ran cannot be mistaken for a clean search.
+        self.last_search_ok: bool = False
+
+    def is_authoritative(self) -> bool:
+        """
+        Whether this connector's results can support a freedom-to-operate claim.
+
+        Mock connectors must override this to return False: fabricated data can
+        neither block a candidate nor clear one.
+        """
+        return True
+
     @abstractmethod
     def search(self, drug_name: str, chemical_class: str = "", limit: int = 10) -> List[Dict]:
         """Search patent database for drug/chemical"""
@@ -203,124 +246,256 @@ class PatentSourceConnector(ABC):
 
 
 class USPTOConnector(PatentSourceConnector):
-    """Connector to USPTO PatentsView API"""
-    
+    """Connector to the USPTO PatentsView Search API (v1).
+
+    The legacy endpoint this used to call (api.patentsview.org/patents/query)
+    was retired. Every request raised, the except returned [], and because an
+    empty list was indistinguishable from "no blocking patents", Stage 2 passed
+    100% of candidates since inception. `last_search_ok` now separates "we
+    looked and found nothing" from "we could not look".
+
+    The v1 API differs from the legacy one in four ways that matter here:
+      * it authenticates with an X-Api-Key header (PATENTSVIEW_API_KEY);
+      * the query goes in a POST JSON body, avoiding URL-length limits;
+      * `patent_number` became `patent_id`, and assignees/inventors/CPC became
+        nested objects rather than flat columns;
+      * paging is `size` + a cursor (`after`), not `per_page`.
+    """
+
+    DEFAULT_URL = "https://search.patentsview.org/api/v1/patent/"
+    # Claims live on their own endpoint in v1. UNVERIFIED: this could not be
+    # exercised without an API key, so fetch_patent_details still returns the
+    # safe empty-claims shape unless a key is present. ClaimClassifier and
+    # FTOAnalyzer have nothing to classify until this is confirmed against the
+    # live API -- do not treat their output as meaningful before then.
+    CLAIMS_URL = "https://search.patentsview.org/api/v1/g_claim/"
+
     def __init__(self):
         super().__init__("USPTO")
-        self.base_url = "https://api.patentsview.org/patents/query"
-    
+        self.base_url = os.getenv("PATENTSVIEW_API_URL", self.DEFAULT_URL)
+        self.api_key = os.getenv("PATENTSVIEW_API_KEY")
+        if not self.api_key:
+            logger.warning(
+                "No PATENTSVIEW_API_KEY set — USPTO searches will be skipped and "
+                "the patent gate will record 'unknown' rather than passing."
+            )
+
+    def _headers(self) -> Dict[str, str]:
+        return {"X-Api-Key": self.api_key or "", "Content-Type": "application/json"}
+
     def search(self, drug_name: str, chemical_class: str = "", limit: int = 10) -> List[Dict]:
-        """Search USPTO for drug-related patents"""
+        """Search USPTO for drug-related patents, restricted to CPC A61K."""
         logger.info(f"Searching USPTO for {drug_name}")
+
+        if not self.api_key:
+            # Not an error, but emphatically not a clean search either.
+            self.last_search_ok = False
+            return []
 
         try:
             fields = [
-                "patent_number",
+                "patent_id",
                 "patent_title",
                 "patent_abstract",
                 "patent_date",
                 "patent_type",
-                "patent_kind",
-                "patent_num_claims",
-                "assignee_organization",
-                "inventor_first_name",
-                "inventor_last_name",
-                "ipc_section",
-                "ipc_class",
-                "ipc_subclass",
+                "assignees.assignee_organization",
+                "inventors.inventor_name_first",
+                "inventors.inventor_name_last",
+                "cpc_current.cpc_subclass_id",
             ]
 
+            # A61K is "preparations for medical purposes". Without this filter
+            # a common drug name matches tens of thousands of unrelated
+            # patents and the result volume is unusable.
             query = {
-                "_or": [
-                    {"_text_phrase": {"patent_title": drug_name}},
-                    {"_text_phrase": {"patent_abstract": drug_name}},
+                "_and": [
+                    {"_or": [
+                        {"_text_phrase": {"patent_title": drug_name}},
+                        {"_text_phrase": {"patent_abstract": drug_name}},
+                    ]},
+                    {"cpc_current.cpc_subclass_id": "A61K"},
                 ]
             }
 
-            params = {
-                "q": json.dumps(query),
-                "f": json.dumps(fields),
-                "o": json.dumps({"per_page": max(1, min(limit, 100))}),
-            }
+            wanted = max(1, min(limit, 1000))
+            normalized: List[Dict] = []
+            after = None
 
-            response = requests.get(self.base_url, params=params, timeout=30)
-            response.raise_for_status()
-            payload = response.json()
-            patents = payload.get("patents", [])
+            while len(normalized) < wanted:
+                options = {"size": min(wanted - len(normalized), 100)}
+                if after:
+                    options["after"] = after
 
-            normalized = []
-            for p in patents:
-                inventors = []
-                if p.get("inventor_first_name") and p.get("inventor_last_name"):
-                    inventors.append(f"{p.get('inventor_last_name')}, {p.get('inventor_first_name')}")
+                body = {
+                    "q": query,
+                    "f": fields,
+                    "o": options,
+                    "s": [{"patent_id": "asc"}],
+                }
 
-                ipc_classes = []
-                ipc_section = p.get("ipc_section")
-                ipc_class = p.get("ipc_class")
-                ipc_subclass = p.get("ipc_subclass")
-                if ipc_section and ipc_class and ipc_subclass:
-                    ipc_classes.append(f"{ipc_section}{ipc_class}{ipc_subclass}")
+                response = http_post(
+                    "patentsview", self.base_url,
+                    json=body, headers=self._headers(), timeout=30,
+                )
+                response.raise_for_status()
+                payload = response.json()
 
-                normalized.append({
-                    "patent_number": p.get("patent_number"),
-                    "patent_title": p.get("patent_title", ""),
-                    "patent_abstract": p.get("patent_abstract", ""),
-                    "patent_date": p.get("patent_date"),
-                    "assignee_organization": p.get("assignee_organization"),
-                    "inventors": inventors,
-                    "ipc_classes": ipc_classes,
-                    "legal_status": "granted",
-                })
+                if payload.get("error"):
+                    raise RuntimeError(f"PatentsView returned error: {payload.get('error')}")
 
+                patents = payload.get("patents") or []
+                if not patents:
+                    break
+
+                for p in patents:
+                    normalized.append(self._normalize(p))
+
+                after = patents[-1].get("patent_id")
+                if not after or len(patents) < options["size"]:
+                    break
+
+            self.last_search_ok = True
             return normalized
+
         except Exception as e:
+            # An empty list here does NOT mean "no blocking patents" — it means we
+            # do not know. last_search_ok is what lets the caller tell the two
+            # apart; without it a dead endpoint reads as freedom-to-operate, which
+            # is how the Stage 2 gate came to pass 100% of candidates.
+            self.last_search_ok = False
             logger.warning(f"USPTO PatentsView search failed: {e}")
             return []
-    
-    def fetch_patent_details(self, patent_id: str) -> Dict:
-        """Fetch full patent with claims"""
-        logger.info(f"Fetching USPTO patent {patent_id}")
+
+    @staticmethod
+    def _normalize(p: Dict) -> Dict:
+        """Flatten a v1 patent record into the shape downstream already reads.
+
+        Downstream keys are unchanged (notably `patent_number`, sourced from
+        v1's `patent_id`) so PatentRecord construction needs no edits.
+        """
+        inventors = []
+        for inv in p.get("inventors") or []:
+            last = inv.get("inventor_name_last")
+            first = inv.get("inventor_name_first")
+            if last and first:
+                inventors.append(f"{last}, {first}")
+            elif last or first:
+                inventors.append(last or first)
+
+        assignees = [
+            a.get("assignee_organization")
+            for a in (p.get("assignees") or [])
+            if a.get("assignee_organization")
+        ]
+
+        cpc_classes = [
+            c.get("cpc_subclass_id")
+            for c in (p.get("cpc_current") or [])
+            if c.get("cpc_subclass_id")
+        ]
 
         return {
+            "patent_number": p.get("patent_id"),
+            "patent_title": p.get("patent_title", ""),
+            "patent_abstract": p.get("patent_abstract", ""),
+            "patent_date": p.get("patent_date"),
+            "assignee_organization": assignees[0] if assignees else None,
+            "inventors": inventors,
+            "ipc_classes": cpc_classes,
+            "legal_status": "granted",
+        }
+
+    def fetch_patent_details(self, patent_id: str) -> Dict:
+        """Fetch a patent's claims from the g_claim endpoint.
+
+        UNVERIFIED against the live API (no key available at the time of
+        writing). On any failure this returns the previous empty-claims shape
+        rather than raising, so a wrong guess about the endpoint degrades to
+        "no claims" instead of breaking Stage 2.
+        """
+        logger.info(f"Fetching USPTO patent {patent_id}")
+
+        details = {
             "patent_number": patent_id,
             "claims": [],
             "description": "",
             "pdf_url": f"https://patents.google.com/patent/{patent_id}/en",
         }
 
+        if not self.api_key:
+            return details
+
+        try:
+            body = {
+                "q": {"patent_id": patent_id},
+                "f": ["claim_sequence", "claim_text", "claim_dependent"],
+                "o": {"size": 100},
+                "s": [{"claim_sequence": "asc"}],
+            }
+            response = http_post(
+                "patentsview", self.CLAIMS_URL,
+                json=body, headers=self._headers(), timeout=30,
+            )
+            response.raise_for_status()
+            payload = response.json()
+
+            claims = payload.get("g_claims") or payload.get("claims") or []
+            details["claims"] = [
+                c.get("claim_text", "") for c in claims if c.get("claim_text")
+            ]
+        except Exception as e:
+            logger.warning(f"USPTO claim fetch failed for {patent_id}: {e}")
+
+        return details
+
 
 class EPOConnector(PatentSourceConnector):
-    """Connector to European Patent Office (EPO) Open Patent Services"""
-    
+    """
+    Placeholder for European Patent Office Open Patent Services.
+
+    NOT IMPLEMENTED. Returns nothing and reports itself non-authoritative, so its
+    silence can never be read as freedom to operate. Implementing it means an OPS
+    account and OAuth against https://ops.epo.org/3.2/rest-services.
+    """
+
     def __init__(self):
         super().__init__("EPO")
         self.base_url = "https://ops.epo.org/3.2/rest-services"
-    
+
+    def is_authoritative(self) -> bool:
+        return False
+
     def search(self, drug_name: str, chemical_class: str = "", limit: int = 10) -> List[Dict]:
-        """Search EPO for patents"""
-        logger.info(f"Searching EPO for {drug_name}")
-        # Mock implementation
+        logger.debug(f"EPO connector not implemented; skipping {drug_name}")
+        self.last_search_ok = False
         return []
-    
+
     def fetch_patent_details(self, patent_id: str) -> Dict:
-        """Fetch EPO patent details"""
         return {}
 
 
 class WIPOConnector(PatentSourceConnector):
-    """Connector to WIPO PATENTSCOPE"""
-    
+    """
+    Placeholder for WIPO PATENTSCOPE.
+
+    NOT IMPLEMENTED — see EPOConnector. PATENTSCOPE has no public REST API; this
+    would need the OPD service or a licensed feed.
+    """
+
     def __init__(self):
         super().__init__("WIPO")
         self.base_url = "https://patentscope.wipo.int/search/en/search.jsf"
-    
+
+    def is_authoritative(self) -> bool:
+        return False
+
     def search(self, drug_name: str, chemical_class: str = "", limit: int = 10) -> List[Dict]:
-        """Search WIPO PATENTSCOPE"""
-        logger.info(f"Searching WIPO for {drug_name}")
+        logger.debug(f"WIPO connector not implemented; skipping {drug_name}")
+        self.last_search_ok = False
         return []
-    
+
     def fetch_patent_details(self, patent_id: str) -> Dict:
-        """Fetch WIPO patent details"""
         return {}
 
 
@@ -374,28 +549,9 @@ class ClaimClassifier:
     """Classify patent claims using LangChain ChatOpenAI + fallback rules"""
     
     def __init__(self):
-        # Initialize LangChain LLM for claim classification
-        self.use_llm = False
-        self.llm = None
-        
-        # Try Groq first if enabled
-        if LANGCHAIN_AVAILABLE and os.getenv("USE_GROQ") and os.getenv("GROQ_API_KEY"):
-            try:
-                self.llm = ChatGroq(model="llama-3.1-8b-instant", temperature=0)
-                self.use_llm = True
-                logger.info("ClaimClassifier: Using Groq (llama-3.1-8b-instant) for classification")
-            except Exception as e:
-                logger.warning(f"ClaimClassifier: Failed to initialize Groq: {e}")
-        
-        # Fallback to OpenAI if Groq not available
-        if not self.use_llm and LANGCHAIN_AVAILABLE and os.getenv("OPENAI_API_KEY"):
-            try:
-                self.llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
-                self.use_llm = True
-                logger.info("ClaimClassifier: Using ChatOpenAI for classification")
-            except Exception as e:
-                logger.warning(f"ClaimClassifier: Failed to initialize ChatOpenAI: {e}")
-        
+        self.llm = get_llm("patent_claim_classification")
+        self.use_llm = self.llm is not None
+
         if not self.use_llm:
             logger.warning("ClaimClassifier: No LLM API key, using rule-based fallback")
         
@@ -475,28 +631,10 @@ class FTOAnalyzer:
     """Analyze claims for Freedom-to-Operate risk using LangChain"""
     
     def __init__(self):
-        # Initialize LangChain LLM for FTO analysis
-        self.use_llm = False
-        self.llm = None
-        
-        # Try Groq first if enabled
-        if LANGCHAIN_AVAILABLE and os.getenv("USE_GROQ") and os.getenv("GROQ_API_KEY"):
-            try:
-                self.llm = ChatGroq(model="llama-3.1-8b-instant", temperature=0.3)
-                self.use_llm = True
-                logger.info("FTOAnalyzer: Using Groq (llama-3.1-8b-instant) for FTO analysis")
-            except Exception as e:
-                logger.warning(f"FTOAnalyzer: Failed to initialize Groq: {e}")
-        
-        # Fallback to OpenAI if Groq not available
-        if not self.use_llm and LANGCHAIN_AVAILABLE and os.getenv("OPENAI_API_KEY"):
-            try:
-                self.llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.3)
-                self.use_llm = True
-                logger.info("FTOAnalyzer: Using ChatOpenAI for FTO analysis")
-            except Exception as e:
-                logger.warning(f"FTOAnalyzer: Failed to initialize ChatOpenAI: {e}")
-        
+        self.llm = get_llm("patent_fto_analysis")
+        self.use_llm = self.llm is not None
+
+
         if not self.use_llm:
             logger.warning("FTOAnalyzer: No LLM API key, using heuristic fallback")
     
@@ -695,9 +833,10 @@ class PatentEmbeddingGenerator:
         self.use_model = False
         self.model = None
         
-        if LANGCHAIN_AVAILABLE:
+        lc = _langchain_vectorstore()
+        if lc:
             try:
-                self.model = SentenceTransformer('allenai-specter')
+                self.model = lc["SentenceTransformer"]('allenai-specter')
                 self.use_model = True
                 logger.info("PatentEmbeddingGenerator: Loaded allenai-specter model")
             except Exception as e:
@@ -765,13 +904,23 @@ class PatentIngestionPipeline:
     
     def ingest_patents(self, drug_name: str, indication: str, 
                       chemical_class: str = "") -> List[PatentRecord]:
-        """Main ETL pipeline for patents"""
+        """
+        Main ETL pipeline for patents.
+
+        Also records `self.last_ingest_authoritative`: True only when at least one
+        authoritative connector completed a search. When it is False the patent
+        list is uninformative — absence of blocking patents means the search did
+        not happen, not that the pair is clear.
+        """
         all_patents = []
         seen_patent_ids = set()
-        
+        self.last_ingest_authoritative = False
+
         for source_name, connector in self.connectors.items():
             try:
                 raw_results = connector.search(drug_name, chemical_class, limit=5)
+                if connector.is_authoritative() and getattr(connector, "last_search_ok", False):
+                    self.last_ingest_authoritative = True
                 logger.info(f"{source_name}: found {len(raw_results)} patents")
                 
                 for raw_patent in raw_results:
@@ -906,11 +1055,12 @@ class PatentIndexManager:
         self.relational_store: Dict[str, PatentRecord] = {}
         self.vector_store = None
         self.embedder = PatentEmbeddingGenerator()
-        self.text_splitter = RecursiveCharacterTextSplitter(
+        lc = _langchain_vectorstore()
+        self.text_splitter = lc["RecursiveCharacterTextSplitter"](
             chunk_size=400,
             chunk_overlap=40,
             length_function=len,
-        ) if LANGCHAIN_AVAILABLE else None
+        ) if lc else None
         logger.info("PatentIndexManager: Initialized with FAISS support")
     
     def store_patent(self, patent: PatentRecord):
@@ -918,11 +1068,12 @@ class PatentIndexManager:
         self.relational_store[patent.record_id] = patent
         
         # Add to vector store
-        if LANGCHAIN_AVAILABLE and self.text_splitter and patent.embedding:
+        lc = _langchain_vectorstore()
+        if lc and self.text_splitter and patent.embedding:
             try:
                 # Create document for FAISS
                 doc_text = f"{patent.title}. {patent.abstract[:500]}"
-                doc = Document(
+                doc = lc["Document"](
                     page_content=doc_text,
                     metadata={
                         'patent_id': patent.patent_id,
@@ -937,7 +1088,7 @@ class PatentIndexManager:
                     # Initialize FAISS with first patent
                     if self.embedder.use_model:
                         embedding_wrapper = SentenceTransformerEmbeddings(self.embedder.model)
-                        self.vector_store = FAISS.from_documents([doc], embedding=embedding_wrapper)
+                        self.vector_store = lc["FAISS"].from_documents([doc], embedding=embedding_wrapper)
                     else:
                         logger.warning("Embedder not available, skipping FAISS initialization")
                 else:
@@ -1036,7 +1187,15 @@ class PatentAgent:
                     except:
                         pass  # Skip if expiry date parsing fails
             
+            # Tri-state outcome. "No blocking patents found" is only meaningful if
+            # a search actually ran — otherwise the honest answer is `unknown`,
+            # and the gate must be recorded as skipped rather than passed. Reading
+            # a failed search as freedom-to-operate is how this gate came to clear
+            # every candidate it ever saw.
+            authoritative = getattr(self.ingestion_pipeline, "last_ingest_authoritative", False)
+
             if blocking_patents_with_expiry:
+                patent_status = "blocked"
                 fto_report.hard_veto = True
                 fto_report.gate_passed = False
                 earliest = min(blocking_patents_with_expiry, key=lambda x: x['years_to_expiry'])
@@ -1048,9 +1207,22 @@ class PatentAgent:
                     f"GATE DECISION: BLOCKED - Skip remaining agents, mark as BLOCKED_BY_PATENT."
                 )
                 logger.warning(f"❌ Stage 2 GATE FAILED: {fto_report.hard_veto_reason}")
-            else:
+            elif not authoritative:
+                patent_status = "unknown"
+                fto_report.hard_veto = False
+                # Not a pass. The candidate proceeds because we have no grounds to
+                # stop it, and every FTO rate reported downstream must exclude it.
                 fto_report.gate_passed = True
-                logger.info(f"✅ Stage 2 GATE PASSED: No blocking patents or all expire within 2 years")
+                fto_report.hard_veto_reason = None
+                logger.warning(
+                    "⚠️  Stage 2 GATE SKIPPED: no authoritative patent source answered "
+                    f"for {drug_name} + {indication}. Freedom-to-operate is UNKNOWN, "
+                    "not clear — exclude this candidate from any reported FTO rate."
+                )
+            else:
+                patent_status = "clear"
+                fto_report.gate_passed = True
+                logger.info("✅ Stage 2 GATE PASSED: no blocking patents, or all expire within 2 years")
             
             # 4. Compile result
             result = {
@@ -1068,19 +1240,34 @@ class PatentAgent:
                     }
                     for p in patents if any(c.blocking_risk == FTOStatus.RED for c in p.claims)
                 ],
+                # Tri-state freedom-to-operate verdict:
+                #   'clear'   — an authoritative source answered, nothing blocks
+                #   'blocked' — an active blocking patent was found
+                #   'unknown' — no authoritative source answered; NOT a pass.
+                # Downstream must condition any reported FTO or gate-rejection rate
+                # on patent_status != 'unknown'.
+                'patent_status': patent_status,
+                'fto_authoritative': authoritative,
+                'gate_skipped': patent_status == 'unknown',
+                'hard_veto': fto_report.hard_veto,
                 'status': 'success' if len(patents) > 0 else 'partial',
                 'timestamp': datetime.utcnow().isoformat(),
             }
-            
-            logger.info(f"Patent Agent: Complete. Status={result['status']}")
+
+            logger.info(f"Patent Agent: Complete. Status={result['status']}, FTO={patent_status}")
             return result
-        
+
         except Exception as e:
             logger.error(f"Patent Agent failed: {str(e)}")
             return {
                 'agent': 'patent_agent',
                 'drug': drug_name,
                 'indication': indication,
+                # The agent itself failed, so freedom-to-operate is unknowable.
+                'patent_status': 'unknown',
+                'fto_authoritative': False,
+                'gate_skipped': True,
+                'hard_veto': False,
                 'status': 'failed',
                 'error': str(e),
                 'timestamp': datetime.utcnow().isoformat(),

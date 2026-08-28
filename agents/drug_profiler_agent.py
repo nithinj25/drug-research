@@ -11,6 +11,9 @@ This is the first agent in the 2-phase discovery pipeline.
 import os
 import logging
 import requests
+
+# All outbound HTTP goes through utils.http_client for caching + rate limiting.
+from utils.http_client import get as http_get
 from typing import Dict, List, Any, Optional
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, UTC
@@ -45,6 +48,10 @@ class DrugProfile:
     smiles: Optional[str] = None
     inchi_key: Optional[str] = None
     error: Optional[str] = None
+    # True when ChEMBL could not be reached or answered, as opposed to
+    # answering "no such molecule". Callers must not read an empty profile as
+    # evidence about the drug when this is set.
+    lookup_failed: bool = False
     timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     
     def to_dict(self) -> Dict:
@@ -85,8 +92,47 @@ class DrugProfilerAgent:
         'atorvastatin': [
             {'target_name': 'HMGCR', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
         ],
+        'rapamycin': [
+            {'target_name': 'FKBP1A', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'MTOR', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'RPTOR', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'EIF4EBP1', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'RPS6KB1', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+        ],
+        'sirolimus': [
+            {'target_name': 'FKBP1A', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'MTOR', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'RPTOR', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'EIF4EBP1', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'RPS6KB1', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+        ],
+        'imatinib': [
+            {'target_name': 'ABL1', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'KIT', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'PDGFRA', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'PDGFRB', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'BCR', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+        ],
+        'auranofin': [
+            {'target_name': 'TXNRD1', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'CFTR', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'ACTIVATOR'},
+            {'target_name': 'PRDX1', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+        ],
+        'methotrexate': [
+            {'target_name': 'DHFR', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'TYMS', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+        ],
+        'doxorubicin': [
+            {'target_name': 'TOP2A', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'TOP2B', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+        ],
+        'everolimus': [
+            {'target_name': 'FKBP1A', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'MTOR', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+            {'target_name': 'RPTOR', 'target_type': 'PROTEIN', 'organism': 'Homo sapiens', 'action_type': 'INHIBITOR'},
+        ],
     }
-    
+
     # Knowledge base: Approved indications
     _approved_indications_kb = {
         'sildenafil': ['erectile dysfunction', 'pulmonary hypertension'],
@@ -94,11 +140,20 @@ class DrugProfilerAgent:
         'metformin': ['type 2 diabetes', 'prediabetes'],
         'ibuprofen': ['pain', 'fever', 'inflammation'],
         'atorvastatin': ['cardiovascular disease', 'hyperlipidemia', 'dyslipidemia'],
+        'rapamycin': ['kidney transplant rejection', 'lymphangioleiomyomatosis', 'tuberous sclerosis'],
+        'sirolimus': ['kidney transplant rejection', 'lymphangioleiomyomatosis', 'tuberous sclerosis'],
+        'imatinib': ['chronic myeloid leukemia', 'gastrointestinal stromal tumor', 'acute lymphoblastic leukemia'],
+        'auranofin': ['rheumatoid arthritis'],
+        'everolimus': ['renal cell carcinoma', 'tuberous sclerosis', 'breast cancer', 'neuroendocrine tumors'],
     }
     
     def __init__(self):
         self.chembl_base_url = "https://www.ebi.ac.uk/chembl/api/data"
         self.timeout = 30
+        # Same idiom as the patent connectors: a search that never completed
+        # must not be readable as a search that found nothing. Starts False so
+        # a profiler that has not run yet cannot look authoritative either.
+        self.last_search_ok: bool = False
         logger.info("DrugProfilerAgent initialized (ChEMBL API + fallback KB)")
     
     def run(self, drug_name: str) -> DrugProfile:
@@ -123,7 +178,20 @@ class DrugProfilerAgent:
             chembl_id, synonyms = self._search_drug(drug_name)
             
             if not chembl_id:
-                profile.error = f"Drug '{drug_name}' not found in ChEMBL"
+                if self.last_search_ok:
+                    profile.error = f"Drug '{drug_name}' not found in ChEMBL"
+                else:
+                    # ChEMBL was down for the whole of run 20260818-propranolol-test
+                    # (3x HTTP 500, then an EBI error page on /status). Reporting
+                    # that as "not found" states a fact about the drug that the
+                    # search never established, and the batch runner recorded the
+                    # empty result as a success -- so resume would skip the drug
+                    # forever on the strength of a transient outage.
+                    profile.lookup_failed = True
+                    profile.error = (
+                        f"ChEMBL lookup for '{drug_name}' did not complete; "
+                        f"whether it is in ChEMBL is unknown"
+                    )
                 logger.warning(profile.error)
                 return profile
             
@@ -170,19 +238,24 @@ class DrugProfilerAgent:
         Returns:
             (chembl_id, list_of_synonyms)
         """
+        self.last_search_ok = False
         try:
             url = f"{self.chembl_base_url}/molecule/search"
             params = {
                 'q': drug_name,
                 'format': 'json'
             }
-            
-            response = requests.get(url, params=params, timeout=self.timeout)
+
+            response = http_get("chembl", url, params=params, timeout=self.timeout)
             response.raise_for_status()
-            
+
             data = response.json()
             molecules = data.get('molecules', [])
-            
+
+            # ChEMBL answered. An empty list is now a real answer about the
+            # drug; before this flag it was indistinguishable from a 500.
+            self.last_search_ok = True
+
             if not molecules:
                 return None, []
             
@@ -217,7 +290,7 @@ class DrugProfilerAgent:
             url = f"{self.chembl_base_url}/molecule/{chembl_id}"
             params = {'format': 'json'}
             
-            response = requests.get(url, params=params, timeout=self.timeout)
+            response = http_get("chembl", url, params=params, timeout=self.timeout)
             response.raise_for_status()
             
             return response.json()
@@ -247,7 +320,7 @@ class DrugProfilerAgent:
                 'limit': 100
             }
             
-            response = requests.get(url, params=params, timeout=self.timeout)
+            response = http_get("chembl", url, params=params, timeout=self.timeout)
             response.raise_for_status()
             
             data = response.json()
@@ -347,7 +420,7 @@ class DrugProfilerAgent:
             url = f"{self.chembl_base_url}/target/{target_chembl_id}"
             params = {'format': 'json'}
             
-            response = requests.get(url, params=params, timeout=self.timeout)
+            response = http_get("chembl", url, params=params, timeout=self.timeout)
             response.raise_for_status()
             
             return response.json()
@@ -369,7 +442,7 @@ class DrugProfilerAgent:
                 'limit': 100
             }
             
-            response = requests.get(url, params=params, timeout=self.timeout)
+            response = http_get("chembl", url, params=params, timeout=self.timeout)
             response.raise_for_status()
             
             data = response.json()
@@ -450,7 +523,7 @@ class DrugProfilerAgent:
                 'limit': 1
             }
             
-            response = requests.get(url, params=params, timeout=self.timeout)
+            response = http_get("chembl", url, params=params, timeout=self.timeout)
             response.raise_for_status()
             
             data = response.json()
@@ -488,7 +561,13 @@ class DrugProfilerAgent:
             # Fallback: use therapeutic flag or first phase to classify
             therapeutic_flag = molecule_data.get('therapeutic_flag')
             if therapeutic_flag:
-                max_phase = molecule_data.get('max_phase', 0)
+                # ChEMBL returns max_phase as a string ("4.0") on some endpoints and
+                # as a number on others; comparing the string to an int raises
+                # TypeError and silently loses drug_class for that drug.
+                try:
+                    max_phase = float(molecule_data.get('max_phase') or 0)
+                except (TypeError, ValueError):
+                    max_phase = 0.0
                 if max_phase >= 4:
                     return "Approved Drug"
                 elif max_phase >= 2:

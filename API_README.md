@@ -1,14 +1,15 @@
 # Drug Repurposing Assistant API
 
-A REST API wrapper around the multi-agent drug repurposing system. Send drug and indication information, and receive comprehensive analysis with evidence from 6 specialized agents.
+A REST API wrapper around the multi-agent drug repurposing system. Send drug and indication information, and receive comprehensive analysis with evidence from the 7-stage pipeline.
 
 ## Quick Start
 
 ### 1. Start the API Server
 
 ```bash
-cd c:\Users\Nithin J\OneDrive\Desktop\ey_project\drug-repurposing-assistant
-python src/api.py
+cd agent_only
+python api.py                                        # or:
+python -m uvicorn api:app --host 127.0.0.1 --port 8000
 ```
 
 Server starts on `http://localhost:8000`
@@ -232,10 +233,9 @@ console.log('Decision:', result.data.reasoning_result.decision_level);
         "dimension_scores": {
           "clinical": 0.65,
           "safety": 0.45,
-          "patent": 0.52,
-          "market": 0.60,
           "molecular": 0.40,
-          "regulatory": 0.50
+          "patent": 0.52,
+          "literature": 0.30
         },
         "supporting_evidence": [ /* evidence items */ ],
         "recommendation": "Recommend further investigation"
@@ -250,11 +250,14 @@ console.log('Decision:', result.data.reasoning_result.decision_level);
 
 ### Agent Results Structure
 
-Each agent (literature, clinical, safety, patent, market, molecular) returns:
+Each agent (molecular, patent, literature, safety, clinical, biomarker) returns:
 - `evidence_items`: List of findings
 - `summary`: Text summary
 - `evidence_count`: Number of pieces of evidence
-- Dimension-specific fields (e.g., safety_score, market_tam, etc.)
+- Dimension-specific fields (e.g. `safety_score`, `overlap_score`, `patent_status`)
+
+A dimension with **no** supporting evidence is excluded from the composite and the
+remaining weights are renormalised — it does not contribute a default score.
 
 ---
 
@@ -271,9 +274,9 @@ ENTREZ_EMAIL=your_email@example.com
 ## Architecture
 
 The API coordinates with:
-- **6 Specialized Agents**: Literature, Clinical, Safety, Patent, Market, Molecular
-- **Reasoning Agent**: Synthesizes evidence across all dimensions
-- **Master Agent**: Orchestrates parallel task execution
+- **8 Specialized Agents**: DrugProfiler, IndicationDiscovery, Molecular, Patent, Literature, Safety, Clinical, Biomarker
+- **Reasoning Agent**: Synthesizes evidence across the five scored dimensions
+- **Master Agent**: Orchestrates the 2-phase pipeline
 
 All agents run synchronously when you submit a request, ensuring complete results are returned.
 
@@ -281,9 +284,13 @@ All agents run synchronously when you submit a request, ensuring complete result
 
 ## Performance
 
-- Single drug-indication analysis: ~5-10 seconds (depending on external API speeds)
-- Batch processing: Linear with number of requests
-- Parallel agent execution: All 6 agents run concurrently within each analysis
+Candidates are evaluated **sequentially**, not in parallel — gates at stages 1, 2
+and 4 exist so that most candidates exit before the expensive stages.
+
+- Cold single-drug run: minutes, dominated by external APIs and the DRKG load
+- Warm (cache hit): 1.55 s → <0.01 s per request; see the caching table in `README.md`
+- For more than one drug, use `scripts/run_batch.py` rather than looping the API —
+  it keeps one `MasterAgent` alive instead of reloading DRKG per process
 
 ---
 
@@ -300,7 +307,7 @@ All errors include detailed error messages for debugging.
 
 ## Next Steps
 
-1. **Start the server** with `python src/api.py`
+1. **Start the server** with `python api.py`
 2. **Visit the interactive docs** at http://localhost:8000/docs
 3. **Try an example request** using the Swagger UI
 4. **Integrate with your application** using the endpoint specifications above
